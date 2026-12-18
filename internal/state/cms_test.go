@@ -195,14 +195,14 @@ func TestCMSNoneIgnoresOpenStackConventions(t *testing.T) {
 	if got := cms.PortAddresses(lspNative); !slices.Equal(got, []string{"10.10.0.1"}) {
 		t.Fatalf("cmsNone.PortAddresses(lspNative) = %v, want [10.10.0.1]", got)
 	}
-	if got := cms.RouterPortAddresses(crNative, st); !slices.Equal(got, []string{"10.10.0.1"}) {
-		t.Fatalf("cmsNone.RouterPortAddresses(crNative) = %v, want [10.10.0.1]", got)
+	if got := st.RouterPortAddresses(crNative); !slices.Equal(got, []string{"10.10.0.1"}) {
+		t.Fatalf("st.RouterPortAddresses(crNative) = %v, want [10.10.0.1]", got)
 	}
-	if got := cms.RouterPortNetwork(crNative, st); got != "native-sw" {
-		t.Fatalf("cmsNone.RouterPortNetwork(crNative) = %q, want native-sw", got)
+	if got := st.RouterPortNetwork(crNative); got != "native-sw" {
+		t.Fatalf("st.RouterPortNetwork(crNative) = %q, want native-sw", got)
 	}
-	if got := cms.RouterPortNetwork(lrpConvOnly, st); got != "" {
-		t.Fatalf("cmsNone.RouterPortNetwork(lrpConvOnly) = %q, want empty (must ignore neutron:network_name)", got)
+	if got := st.RouterPortNetwork(lrpConvOnly); got != "" {
+		t.Fatalf("st.RouterPortNetwork(lrpConvOnly) = %q, want empty (must ignore neutron:network_name)", got)
 	}
 
 	// PreferVMInfoPort returns 0 regardless of neutron:device_id.
@@ -219,16 +219,17 @@ func TestCMSNoneIgnoresOpenStackConventions(t *testing.T) {
 		t.Fatalf("cmsNone.PreferVMInfoPort = %d, want 0", got)
 	}
 
-	if cms.RouterPortInfoLabels() != nil || cms.RouterPortInfoValues(vmWithDev) != nil {
+	noneLabels := cms.Labels()
+	if noneLabels.RouterPortInfo != nil || cms.RouterPortInfoValues(vmWithDev) != nil {
 		t.Fatal("cmsNone RouterPortInfo labels/values must be nil")
 	}
-	if cms.VMPortInfoLabels() != nil || cms.VMPortInfoValues(vmWithDev) != nil {
+	if noneLabels.VMPortInfo != nil || cms.VMPortInfoValues(vmWithDev) != nil {
 		t.Fatal("cmsNone VMPortInfo labels/values must be nil")
 	}
-	if cms.FIPInfoLabels() != nil || cms.FIPInfoValues(vmWithDev) != nil {
+	if noneLabels.FIPInfo != nil || cms.FIPInfoValues(vmWithDev) != nil {
 		t.Fatal("cmsNone FIPInfo labels/values must be nil")
 	}
-	if cms.FIPTrafficLabels() != nil || cms.FIPTrafficValues(st, FIP{}) != nil {
+	if noneLabels.FIPTraffic != nil || cms.FIPTrafficValues(st, FIP{}) != nil {
 		t.Fatal("cmsNone FIPTraffic labels/values must be nil")
 	}
 }
@@ -355,13 +356,13 @@ func TestCMSOpenStackPrecedenceAndLabels(t *testing.T) {
 		t.Fatalf("PortAddresses(fallback) = %v", got)
 	}
 
-	if got := cms.RouterPortAddresses(crForConv, st); !slices.Equal(got, []string{"10.0.0.1/24", "10.0.0.2/24"}) {
+	if got := st.RouterPortAddresses(crForConv); !slices.Equal(got, []string{"10.0.0.1/24", "10.0.0.2/24"}) {
 		t.Fatalf("RouterPortAddresses(crForConv) = %v", got)
 	}
-	if got := cms.RouterPortNetwork(crForConv, st); got != "net-blue" {
+	if got := st.RouterPortNetwork(crForConv); got != "net-blue" {
 		t.Fatalf("RouterPortNetwork(crForConv) = %q, want net-blue", got)
 	}
-	if got := cms.RouterPortNetwork(lrpOrphan, st); got != "ext-fallback-net" {
+	if got := st.RouterPortNetwork(lrpOrphan); got != "ext-fallback-net" {
 		t.Fatalf("RouterPortNetwork(orphan) = %q, want ext-fallback-net", got)
 	}
 
@@ -369,20 +370,21 @@ func TestCMSOpenStackPrecedenceAndLabels(t *testing.T) {
 		t.Fatal("PreferVMInfoPort returned unexpected ordering")
 	}
 
-	if !slices.Equal(cms.RouterPortInfoLabels(), []string{"ext_gw"}) {
-		t.Fatalf("RouterPortInfoLabels = %v", cms.RouterPortInfoLabels())
+	labels := cms.Labels()
+	if !slices.Equal(labels.RouterPortInfo, []string{"ext_gw"}) {
+		t.Fatalf("RouterPortInfo = %v", labels.RouterPortInfo)
 	}
 	if !slices.Equal(cms.RouterPortInfoValues(lrpOrphan), []string{"true"}) {
 		t.Fatalf("RouterPortInfoValues = %v", cms.RouterPortInfoValues(lrpOrphan))
 	}
-	if !slices.Equal(cms.VMPortInfoLabels(), []string{"project_id", "device_id", "fip"}) {
-		t.Fatalf("VMPortInfoLabels = %v", cms.VMPortInfoLabels())
+	if !slices.Equal(labels.VMPortInfo, []string{"project_id", "device_id", "fip"}) {
+		t.Fatalf("VMPortInfo = %v", labels.VMPortInfo)
 	}
 	if !slices.Equal(cms.VMPortInfoValues(vm1), []string{"proj-a", "inst-1", "203.0.113.5"}) {
 		t.Fatalf("VMPortInfoValues = %v", cms.VMPortInfoValues(vm1))
 	}
-	if !slices.Equal(cms.FIPInfoLabels(), []string{"project_id", "port_name", "entry_kind", "device_id"}) {
-		t.Fatalf("FIPInfoLabels = %v", cms.FIPInfoLabels())
+	if !slices.Equal(labels.FIPInfo, []string{"project_id", "port_name", "entry_kind", "device_id"}) {
+		t.Fatalf("FIPInfo = %v", labels.FIPInfo)
 	}
 	if !slices.Equal(cms.FIPInfoValues(vm1), []string{"proj-a", "web-0", "vm", "inst-1"}) {
 		t.Fatalf("FIPInfoValues(vm1) = %v", cms.FIPInfoValues(vm1))
@@ -390,8 +392,8 @@ func TestCMSOpenStackPrecedenceAndLabels(t *testing.T) {
 	if !slices.Equal(cms.FIPInfoValues(vipLB), []string{"proj-lb", "octavia-lb-port", "lb", "lb-1"}) {
 		t.Fatalf("FIPInfoValues(vipLB) = %v", cms.FIPInfoValues(vipLB))
 	}
-	if !slices.Equal(cms.FIPTrafficLabels(), []string{"project_id"}) {
-		t.Fatalf("FIPTrafficLabels = %v", cms.FIPTrafficLabels())
+	if !slices.Equal(labels.FIPTraffic, []string{"project_id"}) {
+		t.Fatalf("FIPTraffic = %v", labels.FIPTraffic)
 	}
 	if got := cms.FIPTrafficValues(st, FIP{RouterDPKey: 7, LogicalIP: "10.0.0.5"}); !slices.Equal(got, []string{"proj-a"}) {
 		t.Fatalf("FIPTrafficValues(vm) = %v, want [proj-a]", got)
@@ -504,5 +506,104 @@ func TestLoaderNeedPortMACAndCMSSelectAndMonitor(t *testing.T) {
 	}
 	if !slices.Contains(pbEntries[0].Columns, "mac") {
 		t.Fatalf("monitor_cond_since Port_Binding columns = %v, want mac included", pbEntries[0].Columns)
+	}
+}
+
+type fakeBadCMS struct {
+	name   string
+	schema LabelSchema
+	rpVals []string
+	vmVals []string
+	fiVals []string
+	ftVals []string
+}
+
+func (f fakeBadCMS) Name() string                                         { return f.name }
+func (fakeBadCMS) DatapathDisplayName(*Datapath) string                   { return "" }
+func (fakeBadCMS) ResolvePeerLRP(*Port, *State) (string, *Datapath, bool) { return "", nil, false }
+func (fakeBadCMS) ResolvePeerLSP(*Port, *State) (*Port, bool)             { return nil, false }
+func (fakeBadCMS) PortAddresses(*Port) []string                           { return nil }
+func (fakeBadCMS) PortNetworkFallback(*Port) string                       { return "" }
+func (fakeBadCMS) PreferVMInfoPort(_, _ *Port) int                        { return 0 }
+func (f fakeBadCMS) Labels() LabelSchema                                  { return f.schema }
+func (f fakeBadCMS) RouterPortInfoValues(*Port) []string                  { return f.rpVals }
+func (f fakeBadCMS) VMPortInfoValues(*Port) []string                      { return f.vmVals }
+func (f fakeBadCMS) FIPInfoValues(*Port) []string                         { return f.fiVals }
+func (f fakeBadCMS) FIPTrafficValues(*State, FIP) []string                { return f.ftVals }
+
+func TestValidateCMS(t *testing.T) {
+	if err := ValidateCMS(nil); err == nil {
+		t.Fatal("ValidateCMS(nil) = nil, want error")
+	}
+	if err := ValidateCMS(cmsNone{}); err != nil {
+		t.Fatalf("ValidateCMS(cmsNone) = %v", err)
+	}
+	if err := ValidateCMS(cmsOpenStack{}); err != nil {
+		t.Fatalf("ValidateCMS(cmsOpenStack) = %v", err)
+	}
+	cases := []struct {
+		name string
+		cms  CMS
+	}{
+		{
+			name: "invalid label regex",
+			cms: fakeBadCMS{
+				name:   "bad-regex",
+				schema: LabelSchema{RouterPortInfo: []string{"bad-label"}},
+				rpVals: []string{""},
+			},
+		},
+		{
+			name: "duplicate label in family",
+			cms: fakeBadCMS{
+				name:   "dup",
+				schema: LabelSchema{VMPortInfo: []string{"tenant", "tenant"}},
+				vmVals: []string{"", ""},
+			},
+		},
+		{
+			name: "collision with base label",
+			cms: fakeBadCMS{
+				name:   "collide",
+				schema: LabelSchema{FIPInfo: []string{"logical_ip"}},
+				fiVals: []string{""},
+			},
+		},
+		{
+			name: "nil-safe value length mismatch",
+			cms: fakeBadCMS{
+				name:   "mismatch",
+				schema: LabelSchema{FIPTraffic: []string{"tenant", "zone"}},
+				ftVals: []string{""},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateCMS(tc.cms); err == nil {
+				t.Fatalf("ValidateCMS(%s) = nil, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestAlignLabelValues(t *testing.T) {
+	in := []string{"a", "b"}
+	exact := AlignLabelValues(in, 2)
+	if !slices.Equal(exact, in) {
+		t.Fatalf("exact = %v, want %v", exact, in)
+	}
+	exact[0] = "z"
+	if in[0] != "z" {
+		t.Fatal("exact-length path unexpectedly allocated a copy")
+	}
+	if got := AlignLabelValues([]string{"a"}, 3); !slices.Equal(got, []string{"a", "", ""}) {
+		t.Fatalf("padded = %v, want [a \"\" \"\"]", got)
+	}
+	if got := AlignLabelValues([]string{"a", "b", "c"}, 2); !slices.Equal(got, []string{"a", "b"}) {
+		t.Fatalf("truncated = %v, want [a b]", got)
+	}
+	if got := AlignLabelValues([]string{"a"}, 0); got != nil {
+		t.Fatalf("want=0 got %v, want nil", got)
 	}
 }

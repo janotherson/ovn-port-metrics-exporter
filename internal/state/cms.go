@@ -4,8 +4,18 @@ package state
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
+
+// LabelSchema defines the CMS-specific label names appended to each enriched
+// metric family.
+type LabelSchema struct {
+	RouterPortInfo []string
+	VMPortInfo     []string
+	FIPInfo        []string
+	FIPTraffic     []string
+}
 
 // CMS adapts OVN Southbound metadata resolution and CMS-specific metric labels
 // for a Cloud Management System profile ("none" or "openstack").
@@ -15,30 +25,117 @@ type CMS interface {
 	ResolvePeerLRP(lsp *Port, st *State) (lrpName string, routerDP *Datapath, ok bool)
 	ResolvePeerLSP(lrp *Port, st *State) (*Port, bool)
 	PortAddresses(p *Port) []string
-	RouterPortAddresses(p *Port, st *State) []string
-	RouterPortNetwork(p *Port, st *State) string
+	PortNetworkFallback(p *Port) string
 	PreferVMInfoPort(a, b *Port) int
 
-	RouterPortInfoLabels() []string
+	Labels() LabelSchema
 	RouterPortInfoValues(p *Port) []string
-	VMPortInfoLabels() []string
 	VMPortInfoValues(p *Port) []string
-	FIPInfoLabels() []string
 	FIPInfoValues(p *Port) []string
-	FIPTrafficLabels() []string
 	FIPTrafficValues(st *State, fip FIP) []string
 }
 
-// NewCMS constructs a CMS adapter for the given profile ("none" or "openstack").
+var promLabelNameRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// ValidateCMS verifies that a CMS adapter is non-nil, emits valid Prometheus
+// label names with no duplicates or collisions against each family's base
+// labels, and produces nil-safe value slices whose lengths match its schema.
+func ValidateCMS(c CMS) error {
+	if c == nil {
+		return fmt.Errorf("cms adapter must not be nil")
+	}
+	schema := c.Labels()
+	type family struct {
+		name   string
+		labels []string
+		base   []string
+		values []string
+	}
+	families := []family{
+		{
+			name:   "RouterPortInfo",
+			labels: schema.RouterPortInfo,
+			base:   []string{"chassis", "router", "port", "network", "addresses"},
+			values: c.RouterPortInfoValues(nil),
+		},
+		{
+			name:   "VMPortInfo",
+			labels: schema.VMPortInfo,
+			base:   []string{"chassis", "port", "network", "addresses"},
+			values: c.VMPortInfoValues(nil),
+		},
+		{
+			name:   "FIPInfo",
+			labels: schema.FIPInfo,
+			base:   []string{"chassis", "router", "fip", "logical_ip", "port"},
+			values: c.FIPInfoValues(nil),
+		},
+		{
+			name:   "FIPTraffic",
+			labels: schema.FIPTraffic,
+			base:   []string{"chassis", "router", "fip", "direction"},
+			values: c.FIPTrafficValues(nil, FIP{}),
+		},
+	}
+	for _, f := range families {
+		baseSet := make(map[string]struct{}, len(f.base))
+		for _, b := range f.base {
+			baseSet[b] = struct{}{}
+		}
+		seen := make(map[string]struct{}, len(f.labels))
+		for _, name := range f.labels {
+			if !promLabelNameRe.MatchString(name) {
+				return fmt.Errorf("cms %q %s label %q does not match %s", c.Name(), f.name, name, promLabelNameRe.String())
+			}
+			if _, ok := baseSet[name]; ok {
+				return fmt.Errorf("cms %q %s label %q collides with base metric label", c.Name(), f.name, name)
+			}
+			if _, ok := seen[name]; ok {
+				return fmt.Errorf("cms %q %s contains duplicate label %q", c.Name(), f.name, name)
+			}
+			seen[name] = struct{}{}
+		}
+		if len(f.values) != len(f.labels) {
+			return fmt.Errorf("cms %q %s returned %d nil-safe values for %d labels", c.Name(), f.name, len(f.values), len(f.labels))
+		}
+	}
+	return nil
+}
+
+// AlignLabelValues returns a slice of length want matching vals. When
+// len(vals) == want, vals is returned without allocation; shorter slices are
+// padded with empty strings and longer slices are truncated.
+func AlignLabelValues(vals []string, want int) []string {
+	if want <= 0 {
+		return nil
+	}
+	if len(vals) == want {
+		return vals
+	}
+	if len(vals) > want {
+		return vals[:want]
+	}
+	out := make([]string, want)
+	copy(out, vals)
+	return out
+}
+
+// NewCMS constructs a validated CMS adapter for the given profile ("none" or
+// "openstack").
 func NewCMS(name string) (CMS, error) {
+	var c CMS
 	switch name {
 	case "none":
-		return cmsNone{}, nil
+		c = cmsNone{}
 	case "openstack":
-		return cmsOpenStack{}, nil
+		c = cmsOpenStack{}
 	default:
 		return nil, fmt.Errorf("unknown CMS adapter %q: must be \"none\" or \"openstack\"", name)
 	}
+	if err := ValidateCMS(c); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 func dedupStrings(in []string) []string {
@@ -140,49 +237,14 @@ func (cmsNone) PortAddresses(p *Port) []string {
 	return dedupStrings(p.Addresses)
 }
 
-func (c cmsNone) RouterPortAddresses(p *Port, st *State) []string {
-	if p == nil {
-		return nil
-	}
-	if lsp, ok := c.ResolvePeerLSP(p, st); ok {
-		if addrs := c.PortAddresses(lsp); len(addrs) > 0 {
-			return addrs
-		}
-	}
-	if p.Type == "chassisredirect" && st != nil {
-		if peer, ok := st.PortByName[PeerName(p.LogicalPort)]; ok {
-			if addrs := c.PortAddresses(peer); len(addrs) > 0 {
-				return addrs
-			}
-		}
-	}
-	return c.PortAddresses(p)
-}
-
-func (c cmsNone) RouterPortNetwork(p *Port, st *State) string {
-	if p == nil || st == nil {
-		return ""
-	}
-	if dp := st.Datapaths[p.DPKey]; dp != nil && dp.Type == "logical-switch" {
-		return c.DatapathDisplayName(dp)
-	}
-	if lsp, ok := c.ResolvePeerLSP(p, st); ok {
-		if dp := st.Datapaths[lsp.DPKey]; dp != nil && dp.Type == "logical-switch" {
-			return c.DatapathDisplayName(dp)
-		}
-	}
-	return ""
-}
+func (cmsNone) PortNetworkFallback(*Port) string { return "" }
 
 func (cmsNone) PreferVMInfoPort(_, _ *Port) int { return 0 }
 
-func (cmsNone) RouterPortInfoLabels() []string        { return nil }
+func (cmsNone) Labels() LabelSchema                   { return LabelSchema{} }
 func (cmsNone) RouterPortInfoValues(*Port) []string   { return nil }
-func (cmsNone) VMPortInfoLabels() []string            { return nil }
 func (cmsNone) VMPortInfoValues(*Port) []string       { return nil }
-func (cmsNone) FIPInfoLabels() []string               { return nil }
 func (cmsNone) FIPInfoValues(*Port) []string          { return nil }
-func (cmsNone) FIPTrafficLabels() []string            { return nil }
 func (cmsNone) FIPTrafficValues(*State, FIP) []string { return nil }
 
 // cmsOpenStack implements Neutron / Nova / Octavia metadata enrichment.
@@ -260,45 +322,9 @@ func (cmsOpenStack) PortAddresses(p *Port) []string {
 	return dedupStrings(p.Addresses)
 }
 
-func (c cmsOpenStack) RouterPortAddresses(p *Port, st *State) []string {
-	if p == nil {
-		return nil
-	}
-	if lsp, ok := c.ResolvePeerLSP(p, st); ok {
-		if addrs := c.PortAddresses(lsp); len(addrs) > 0 {
-			return addrs
-		}
-	}
-	if p.Type == "chassisredirect" && st != nil {
-		if peer, ok := st.PortByName[PeerName(p.LogicalPort)]; ok {
-			if addrs := c.PortAddresses(peer); len(addrs) > 0 {
-				return addrs
-			}
-		}
-	}
-	return c.PortAddresses(p)
-}
-
-func (c cmsOpenStack) RouterPortNetwork(p *Port, st *State) string {
+func (cmsOpenStack) PortNetworkFallback(p *Port) string {
 	if p == nil {
 		return ""
-	}
-	if st != nil {
-		if dp := st.Datapaths[p.DPKey]; dp != nil && dp.Type == "logical-switch" {
-			return c.DatapathDisplayName(dp)
-		}
-		if lsp, ok := c.ResolvePeerLSP(p, st); ok {
-			if dp := st.Datapaths[lsp.DPKey]; dp != nil && dp.Type == "logical-switch" {
-				return c.DatapathDisplayName(dp)
-			}
-		}
-		if p.Type == "chassisredirect" {
-			if peer, ok := st.PortByName[PeerName(p.LogicalPort)]; ok {
-				if netName := peer.ExternalIDs["neutron:network_name"]; netName != "" {
-					return netName
-				}
-			}
-		}
 	}
 	return p.ExternalIDs["neutron:network_name"]
 }
@@ -315,8 +341,13 @@ func (cmsOpenStack) PreferVMInfoPort(a, b *Port) int {
 	return -1
 }
 
-func (cmsOpenStack) RouterPortInfoLabels() []string {
-	return []string{"ext_gw"}
+func (cmsOpenStack) Labels() LabelSchema {
+	return LabelSchema{
+		RouterPortInfo: []string{"ext_gw"},
+		VMPortInfo:     []string{"project_id", "device_id", "fip"},
+		FIPInfo:        []string{"project_id", "port_name", "entry_kind", "device_id"},
+		FIPTraffic:     []string{"project_id"},
+	}
 }
 
 func (cmsOpenStack) RouterPortInfoValues(p *Port) []string {
@@ -324,10 +355,6 @@ func (cmsOpenStack) RouterPortInfoValues(p *Port) []string {
 		return []string{""}
 	}
 	return []string{strings.ToLower(p.ExternalIDs["neutron:is_ext_gw"])}
-}
-
-func (cmsOpenStack) VMPortInfoLabels() []string {
-	return []string{"project_id", "device_id", "fip"}
 }
 
 func (cmsOpenStack) VMPortInfoValues(p *Port) []string {
@@ -341,10 +368,6 @@ func (cmsOpenStack) VMPortInfoValues(p *Port) []string {
 	}
 }
 
-func (cmsOpenStack) FIPInfoLabels() []string {
-	return []string{"project_id", "port_name", "entry_kind", "device_id"}
-}
-
 func (cmsOpenStack) FIPInfoValues(p *Port) []string {
 	if p == nil {
 		return []string{"", "", "", ""}
@@ -355,10 +378,6 @@ func (cmsOpenStack) FIPInfoValues(p *Port) []string {
 		entryKind(p.ExternalIDs["neutron:device_owner"]),
 		p.ExternalIDs["neutron:device_id"],
 	}
-}
-
-func (cmsOpenStack) FIPTrafficLabels() []string {
-	return []string{"project_id"}
 }
 
 func (cmsOpenStack) FIPTrafficValues(st *State, fip FIP) []string {

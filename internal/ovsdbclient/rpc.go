@@ -1080,25 +1080,3 @@ func (c *Client) monitorWithMethod(method, database string, requests map[string]
 		}
 	}
 }
-
-// sharedClients is the package-level registry of persistent clients, keyed
-// by endpoint. The local OVS unix socket is the main user: a fresh dial per
-// scrape costs an extra round trip for zero benefit.
-//
-// Process-lifetime singleton by design: clients handed out here are shared
-// by every caller of the endpoint and are never removed or recreated, so a
-// caller that cycles connections must NOT Close a Shared() client — Close
-// would permanently fail it for every other holder (a closed client never
-// redials) while the registry keeps serving the same dead instance.
-var sharedClients sync.Map // endpoint -> *Client
-
-// Shared returns the persistent client for the endpoint, creating it on
-// first use.
-func Shared(endpoint string) *Client {
-	if v, ok := sharedClients.Load(endpoint); ok {
-		return v.(*Client)
-	}
-	c := NewClient(endpoint)
-	actual, _ := sharedClients.LoadOrStore(endpoint, c)
-	return actual.(*Client)
-}

@@ -8,18 +8,22 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"slices"
 	"sort"
 	"time"
 
+	"github.com/janotherson/ovn-port-metrics-exporter/internal/ovsdbclient"
 	"github.com/janotherson/ovn-port-metrics-exporter/internal/state"
 )
 
 func main() {
 	fs := flag.NewFlagSet("loaddebug", flag.ContinueOnError)
 	nbRaw := fs.String("ovn.nb-endpoint", "", "optional OVN NB DB endpoint(s), comma-separated")
+	sslCA := fs.String("ovn.ssl-ca", "", "path to PEM CA bundle for ssl: OVSDB endpoints")
+	sslCert := fs.String("ovn.ssl-cert", "", "path to PEM client certificate for ssl: OVSDB endpoints")
+	sslKey := fs.String("ovn.ssl-key", "", "path to PEM client private key for ssl: OVSDB endpoints")
 	cmsName := fs.String("cms", "none", "CMS metadata adapter profile (none or openstack)")
 	fip := fs.Bool("fip", true, "include FIP Logical_Flow / Port_Binding.mac queries")
 	omitVIFs := fs.Bool("omit-vifs", false, "filter out VM VIF Port_Binding rows server-side (only when --fip=false)")
@@ -35,6 +39,11 @@ func main() {
 		os.Exit(2)
 	}
 	cms, err := state.NewCMS(*cmsName)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ERR:", err)
+		os.Exit(2)
+	}
+	tlsCfg, err := ovsdbclient.LoadTLSConfig(*sslCA, *sslCert, *sslKey)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ERR:", err)
 		os.Exit(2)
@@ -57,7 +66,11 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	loader := state.NewLoaderWithLogger(30*time.Second, log.New(os.Stderr, "", 0))
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	loader := state.NewLoaderWithLogger(30*time.Second, logger)
+	if tlsCfg != nil {
+		loader.SetTLSConfig(tlsCfg)
+	}
 	loader.CMS = cms
 	loader.MonitorEnabled = *monitor
 	loader.SelectFallback = !*monitor

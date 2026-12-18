@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -157,7 +158,12 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 		logger.Printf("[warn] %v; defaulting to \"none\"", err)
 		cms, _ = state.NewCMS("none")
 	}
-	loader := state.NewLoaderWithLogger(cfg.CacheSBTTL, logger)
+	var sl *slog.Logger
+	if w := logger.Writer(); w != nil && w != io.Discard {
+		sl = slog.New(slog.NewTextHandler(w, nil))
+	}
+	loader := state.NewLoaderWithLogger(cfg.CacheSBTTL, sl)
+	labels := cms.Labels()
 	loader.CMS = cms
 	loader.MonitorEnabled = cfg.CacheSBMonitor
 	loader.SelectFallback = cfg.CacheSBSelectFallback
@@ -256,10 +262,10 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 			[]string{"kind", "chassis", "network", "direction"}, nil),
 		routerInfo: prometheus.NewDesc("ovn_router_port_info",
 			"OVN logical router port metadata (value always 1). ext_gw is included when --cms=openstack.",
-			append([]string{"chassis", "router", "port", "network", "addresses"}, cms.RouterPortInfoLabels()...), nil),
+			append([]string{"chassis", "router", "port", "network", "addresses"}, labels.RouterPortInfo...), nil),
 		vmInfo: prometheus.NewDesc("ovn_vm_port_info",
 			"OVN VM (VIF) logical port metadata (value always 1). project_id, device_id, and fip are included when --cms=openstack.",
-			append([]string{"chassis", "port", "network", "addresses"}, cms.VMPortInfoLabels()...), nil),
+			append([]string{"chassis", "port", "network", "addresses"}, labels.VMPortInfo...), nil),
 		// Per-FIP families (documented in the config flag help and
 		// docs/architecture.md): single distributed router-vantage mode.
 		fipInfo: prometheus.NewDesc("ovn_fip_info",
@@ -271,7 +277,7 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 				"max/count, never sum. When --cms=openstack, includes project_id, "+
 				"port_name, entry_kind (\"lb\" for Octavia VIP, \"vm\" for tenant "+
 				"VIF, \"\" otherwise), and device_id. Gate: --traffic.fip.",
-			append([]string{"chassis", "router", "fip", "logical_ip", "port"}, cms.FIPInfoLabels()...), nil),
+			append([]string{"chassis", "router", "fip", "logical_ip", "port"}, labels.FIPInfo...), nil),
 		fipPkts: prometheus.NewDesc("ovn_fip_traffic_packets_total",
 			"Packets hitting the FIP's router-pipeline flows — the exact north-south "+
 				"traffic at the termination point, independent of where the FIP is bound "+
@@ -293,11 +299,11 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 				"is resolved via the bound port when --cms=openstack. Never SUM "+
 				"directions; never SUM with the per-port families — traffic overlaps. "+
 				"Gate: --traffic.fip.",
-			append([]string{"chassis", "router", "fip", "direction"}, cms.FIPTrafficLabels()...), nil),
+			append([]string{"chassis", "router", "fip", "direction"}, labels.FIPTraffic...), nil),
 		fipByts: prometheus.NewDesc("ovn_fip_traffic_bytes_total",
 			"Bytes hitting the FIP's router-pipeline flows — see "+
 				"ovn_fip_traffic_packets_total for the full semantics.",
-			append([]string{"chassis", "router", "fip", "direction"}, cms.FIPTrafficLabels()...), nil),
+			append([]string{"chassis", "router", "fip", "direction"}, labels.FIPTraffic...), nil),
 
 		bridgePkts: prometheus.NewDesc("ovn_bridge_flow_packets_total",
 			"Total packets seen by all flows of the bridge (OFPST_AGGREGATE, all tables).",
@@ -1645,7 +1651,7 @@ func (e *Exporter) emitRouterInfo(ch chan<- prometheus.Metric, res *scrapeResult
 		}
 	}
 	for _, c := range best {
-		vals := make([]string, 0, 5+len(e.cms.RouterPortInfoLabels()))
+		vals := make([]string, 0, 5+len(e.cms.Labels().RouterPortInfo))
 		vals = append(vals,
 			chassis,
 			res.st.DisplayName(c.dp),
@@ -1964,7 +1970,7 @@ func (e *Exporter) emitVMInfo(ch chan<- prometheus.Metric, res *scrapeResult, ch
 	}
 	n := 0
 	for _, c := range best {
-		vals := make([]string, 0, 4+len(e.cms.VMPortInfoLabels()))
+		vals := make([]string, 0, 4+len(e.cms.Labels().VMPortInfo))
 		vals = append(vals,
 			chassis,
 			c.p.LogicalPort,
@@ -2076,7 +2082,7 @@ func (e *Exporter) emitFIPInfo(ch chan<- prometheus.Metric, res *scrapeResult, c
 				continue
 			}
 			seen[k] = true
-			vals := make([]string, 0, 5+len(e.cms.FIPInfoLabels()))
+			vals := make([]string, 0, 5+len(e.cms.Labels().FIPInfo))
 			vals = append(vals,
 				chassis,
 				fip.RouterName,

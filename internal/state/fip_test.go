@@ -651,3 +651,249 @@ func TestFIPPortCandidatesScopedToRouterAndVirtualPort(t *testing.T) {
 		t.Fatalf("virtual port candidates = %+v, want [vip-r1]", cvip)
 	}
 }
+
+func TestParseFIPFlowsIPv6AndStrictRejections(t *testing.T) {
+	dnatCases := []struct {
+		name     string
+		match    string
+		actions  string
+		wantFIP  string
+		wantInt  string
+		wantSkip bool
+	}{
+		{
+			name:    "plain bare ipv6",
+			match:   `ip6 && ip6.dst == 2001:0db8::0001 && inport == "lrp-ext"`,
+			actions: `ct_dnat(fd00:0000::0010);`,
+			wantFIP: "2001:db8::1",
+			wantInt: "fd00::10",
+		},
+		{
+			name:    "quoted ipv6 and czone",
+			match:   `ip6.dst == "2001:0DB8:0000:0000::0002"`,
+			actions: `ct_dnat_in_czone("fd00:0001::0020");`,
+			wantFIP: "2001:db8::2",
+			wantInt: "fd00:1::20",
+		},
+		{
+			name:     "mixed v6 match v4 action rejected",
+			match:    `ip6.dst == 2001:db8::1`,
+			actions:  `ct_dnat(10.0.0.5);`,
+			wantSkip: true,
+		},
+		{
+			name:     "mixed v4 match v6 action rejected",
+			match:    `ip4.dst == 198.51.100.1`,
+			actions:  `ct_dnat(fd00::10);`,
+			wantSkip: true,
+		},
+		{
+			name:     "ipv4-mapped ipv6 rejected",
+			match:    `ip6.dst == ::ffff:198.51.100.1`,
+			actions:  `ct_dnat(fd00::10);`,
+			wantSkip: true,
+		},
+		{
+			name:     "ipv6 cidr /64 rejected",
+			match:    `ip6.dst == 2001:db8::/64`,
+			actions:  `ct_dnat(fd00::10);`,
+			wantSkip: true,
+		},
+		{
+			name:     "ipv6 cidr /128 rejected",
+			match:    `ip6.dst == 2001:db8::1/128`,
+			actions:  `ct_dnat(fd00::10);`,
+			wantSkip: true,
+		},
+		{
+			name:     "ipv6 zone id rejected in match",
+			match:    `ip6.dst == fe80::1%eth0`,
+			actions:  `ct_dnat(fd00::10);`,
+			wantSkip: true,
+		},
+		{
+			name:     "ipv6 zone id rejected in action",
+			match:    `ip6.dst == 2001:db8::1`,
+			actions:  `ct_dnat(fe80::1%eth0);`,
+			wantSkip: true,
+		},
+		{
+			name:     "unbalanced quote in ipv6 action rejected",
+			match:    `ip6.dst == 2001:db8::1`,
+			actions:  `ct_dnat("fd00::10);`,
+			wantSkip: true,
+		},
+		{
+			name:     "unbalanced quote in ipv6 match rejected",
+			match:    `ip6.dst == 2001:db8::1"`,
+			actions:  `ct_dnat(fd00::10);`,
+			wantSkip: true,
+		},
+		{
+			name:     "trailing colon junk rejected",
+			match:    `ip6.dst == 2001:db8::1:xyz`,
+			actions:  `ct_dnat(fd00::10);`,
+			wantSkip: true,
+		},
+		{
+			name:     "multi-arg ipv6 LB rejected",
+			match:    `ip6.dst == 2001:db8::1`,
+			actions:  `ct_dnat(fd00::10,fd00::11);`,
+			wantSkip: true,
+		},
+		{
+			name:     "conflicting family tokens in match rejected",
+			match:    `ip4.dst == 198.51.100.1 && ip6.dst == 2001:db8::1`,
+			actions:  `ct_dnat(fd00::10);`,
+			wantSkip: true,
+		},
+	}
+	for _, tc := range dnatCases {
+		t.Run("dnat/"+tc.name, func(t *testing.T) {
+			fip, internal, ok := parseFIPDNATFlow(tc.match, tc.actions)
+			if tc.wantSkip {
+				if ok {
+					t.Fatalf("parseFIPDNATFlow(%q, %q) = (%q, %q), want skip", tc.match, tc.actions, fip, internal)
+				}
+				return
+			}
+			if !ok || fip != tc.wantFIP || internal != tc.wantInt {
+				t.Fatalf("parseFIPDNATFlow(%q, %q) = (%q, %q, %v), want (%q, %q, true)",
+					tc.match, tc.actions, fip, internal, ok, tc.wantFIP, tc.wantInt)
+			}
+		})
+	}
+
+	snatCases := []struct {
+		name     string
+		match    string
+		actions  string
+		wantInt  string
+		wantFIP  string
+		wantSkip bool
+	}{
+		{
+			name:    "plain ipv6",
+			match:   `ip6.src == fd00:0000::0010`,
+			actions: `ct_snat(2001:0db8::0001);`,
+			wantInt: "fd00::10",
+			wantFIP: "2001:db8::1",
+		},
+		{
+			name:    "compound eth.src and ct_snat_in_czone ipv6",
+			match:   `ip6 && ip6.src == "fd00:0001::0020" && outport == "lrp-ext"`,
+			actions: `eth.src = fa:16:3e:01:02:03; ct_snat_in_czone("2001:0DB8::0002");`,
+			wantInt: "fd00:1::20",
+			wantFIP: "2001:db8::2",
+		},
+		{
+			name:     "mixed v6 match v4 action rejected",
+			match:    `ip6.src == fd00::10`,
+			actions:  `ct_snat(198.51.100.1);`,
+			wantSkip: true,
+		},
+		{
+			name:     "ipv4-mapped ipv6 action rejected",
+			match:    `ip6.src == fd00::10`,
+			actions:  `ct_snat(::ffff:198.51.100.1);`,
+			wantSkip: true,
+		},
+		{
+			name:     "ipv6 cidr /128 rejected",
+			match:    `ip6.src == fd00::10/128`,
+			actions:  `ct_snat(2001:db8::1);`,
+			wantSkip: true,
+		},
+		{
+			name:     "trailing junk after quoted ipv6 rejected",
+			match:    `ip6.src == "fd00::10"x`,
+			actions:  `ct_snat(2001:db8::1);`,
+			wantSkip: true,
+		},
+	}
+	for _, tc := range snatCases {
+		t.Run("snat/"+tc.name, func(t *testing.T) {
+			internal, fip, ok := parseFIPSNATFlow(tc.match, tc.actions)
+			if tc.wantSkip {
+				if ok {
+					t.Fatalf("parseFIPSNATFlow(%q, %q) = (%q, %q), want skip", tc.match, tc.actions, internal, fip)
+				}
+				return
+			}
+			if !ok || internal != tc.wantInt || fip != tc.wantFIP {
+				t.Fatalf("parseFIPSNATFlow(%q, %q) = (%q, %q, %v), want (%q, %q, true)",
+					tc.match, tc.actions, internal, fip, ok, tc.wantInt, tc.wantFIP)
+			}
+		})
+	}
+}
+
+func TestBuildFIPsDualStackAndCanonicalization(t *testing.T) {
+	sb := newFakeOVSDB(t)
+	sb.rows = map[string][]map[string]any{
+		"Datapath_Binding": {
+			{"_uuid": []any{"uuid", "dpr"}, "tunnel_key": float64(1),
+				"external_ids": extMap("logical-router", "lr-1", "name", "dual-r1")},
+			{"_uuid": []any{"uuid", "dps"}, "tunnel_key": float64(2),
+				"external_ids": extMap("logical-switch", "ls-1", "name", "dual-s1")},
+		},
+		"Port_Binding": {
+			{"_uuid": []any{"uuid", "lrp"}, "tunnel_key": float64(1), "logical_port": "lrp-s1",
+				"type": "patch", "datapath": []any{"uuid", "dpr"},
+				"external_ids": extMap(), "options": extMap("peer", "lsp-s1")},
+			{"_uuid": []any{"uuid", "lsp"}, "tunnel_key": float64(1), "logical_port": "lsp-s1",
+				"type": "patch", "datapath": []any{"uuid", "dps"},
+				"external_ids": extMap(), "options": extMap("peer", "lrp-s1")},
+			{"_uuid": []any{"uuid", "vm1"}, "tunnel_key": float64(2), "logical_port": "vm-dual",
+				"type": "", "datapath": []any{"uuid", "dps"},
+				"mac":          setVal("fa:16:3e:00:00:09 10.0.0.9 2001:0DB8:0000::0009 fe80::1%eth0"),
+				"external_ids": extMap(), "options": extMap()},
+			{"_uuid": []any{"uuid", "vip6"}, "tunnel_key": float64(3), "logical_port": "vip-v6",
+				"type": "virtual", "datapath": []any{"uuid", "dps"},
+				"mac":          setVal(),
+				"external_ids": extMap(), "options": extMap("virtual-ip", "FD00:0000::0099")},
+		},
+		lfTable: {
+			{"logical_datapath": []any{"uuid", "dpr"},
+				"match":   `ip4.dst == 198.51.100.9 && inport == "lrp-ext"`,
+				"actions": `ct_dnat(10.0.0.9);`},
+			{"logical_datapath": []any{"uuid", "dpr"},
+				"match":   `ip4.src == 10.0.0.9 && outport == "lrp-ext"`,
+				"actions": `eth.src = fa:16:3e:00:00:01; ct_snat(198.51.100.9);`},
+			{"logical_datapath": []any{"uuid", "dpr"},
+				"match":   `ip6.dst == 2001:0db8:ffff::0009 && inport == "lrp-ext"`,
+				"actions": `ct_dnat(2001:0db8::0009);`},
+			{"logical_datapath": []any{"uuid", "dpr"},
+				"match":   `ip6.src == 2001:0db8::0009 && outport == "lrp-ext"`,
+				"actions": `eth.src = fa:16:3e:00:00:01; ct_snat(2001:0DB8:FFFF::9);`},
+			{"logical_datapath": []any{"uuid", "dpr"},
+				"match":   `ip6.dst == 2001:db8:ffff::99 && inport == "lrp-ext"`,
+				"actions": `ct_dnat(fd00::99);`},
+			{"logical_datapath": []any{"uuid", "dpr"},
+				"match":   `ip6.src == fd00:0000::0099 && outport == "lrp-ext"`,
+				"actions": `ct_snat(2001:db8:ffff::99);`},
+		},
+	}
+
+	st, err := LoadSB([]string{sb.endpoint()}, nil)
+	if err != nil {
+		t.Fatalf("LoadSB: %v", err)
+	}
+	if len(st.FIPs) != 3 {
+		t.Fatalf("got %d FIPs (%+v), want 3", len(st.FIPs), st.FIPs)
+	}
+	// Canonicalized Port_Binding.mac matched canonicalized IPv6 FIP.
+	c6 := st.FIPPortCandidates(FIP{RouterDPKey: 1, LogicalIP: "2001:db8::9"})
+	if len(c6) != 1 || c6[0].LogicalPort != "vm-dual" {
+		t.Fatalf("IPv6 FIP candidates = %+v, want [vm-dual]", c6)
+	}
+	// Zone-scoped token in Port_Binding.mac must be skipped.
+	if _, hasZone := st.PortsByIP["fe80::1%eth0"]; hasZone {
+		t.Fatal("zone-scoped IPv6 address must not be indexed in PortsByIP")
+	}
+	// Canonicalized virtual-ip matched canonicalized IPv6 FIP.
+	cvip := st.FIPPortCandidates(FIP{RouterDPKey: 1, LogicalIP: "fd00::99"})
+	if len(cvip) != 1 || cvip[0].LogicalPort != "vip-v6" {
+		t.Fatalf("IPv6 virtual port candidates = %+v, want [vip-v6]", cvip)
+	}
+}
