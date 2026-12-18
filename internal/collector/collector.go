@@ -30,6 +30,7 @@ type Exporter struct {
 	cfg    *config.Config
 	logger *log.Logger
 	debug  bool
+	cms    state.CMS
 	loader *state.Loader
 
 	// Scrape-source log dedup: warn on failure/recovery transitions only.
@@ -85,29 +86,32 @@ type Exporter struct {
 	// decoupled from the pushing handler's lifetime.
 	scrapeCtxs scrapeCtxHolder
 
-	up          *prometheus.Desc
-	scrapeDur   *prometheus.Desc
-	lastScrape  *prometheus.Desc
-	phaseDur    *prometheus.Desc
-	flowsSeen   *prometheus.Desc
-	sbObjects   *prometheus.Desc
-	seriesEmit  *prometheus.Desc
-	cacheHits   *prometheus.Desc
-	cacheMiss   *prometheus.Desc
-	sbAge       *prometheus.Desc
-	sbReplicaUp *prometheus.Desc
-	sbEndpoint  *prometheus.Desc
-	scrapeErrs  *prometheus.CounterVec
-	trafficPkts *prometheus.Desc
-	trafficByts *prometheus.Desc
-	nodePkts    *prometheus.Desc
-	nodeByts    *prometheus.Desc
-	netPkts     *prometheus.Desc
-	netByts     *prometheus.Desc
-	info        *prometheus.Desc
-	fipInfo     *prometheus.Desc
-	fipRPkts    *prometheus.Desc
-	fipRByts    *prometheus.Desc
+	up            *prometheus.Desc
+	scrapeDur     *prometheus.Desc
+	lastScrape    *prometheus.Desc
+	phaseDur      *prometheus.Desc
+	flowsSeen     *prometheus.Desc
+	sbObjects     *prometheus.Desc
+	seriesEmit    *prometheus.Desc
+	cacheHits     *prometheus.Desc
+	cacheMiss     *prometheus.Desc
+	sbAge         *prometheus.Desc
+	sbReplicaUp   *prometheus.Desc
+	sbEndpoint    *prometheus.Desc
+	scrapeErrs    *prometheus.CounterVec
+	trafficPkts   *prometheus.Desc
+	trafficByts   *prometheus.Desc
+	routerPkts    *prometheus.Desc
+	routerByts    *prometheus.Desc
+	vmChassisPkts *prometheus.Desc
+	vmChassisByts *prometheus.Desc
+	netPkts       *prometheus.Desc
+	netByts       *prometheus.Desc
+	routerInfo    *prometheus.Desc
+	vmInfo        *prometheus.Desc
+	fipInfo       *prometheus.Desc
+	fipPkts       *prometheus.Desc
+	fipByts       *prometheus.Desc
 	// Bridge-level supplementary statistics.
 	bridgePkts         *prometheus.Desc
 	bridgeByts         *prometheus.Desc
@@ -144,12 +148,23 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
+	cmsName := cfg.CMS
+	if cmsName == "" {
+		cmsName = "none"
+	}
+	cms, err := state.NewCMS(cmsName)
+	if err != nil {
+		logger.Printf("[warn] %v; defaulting to \"none\"", err)
+		cms, _ = state.NewCMS("none")
+	}
 	loader := state.NewLoaderWithLogger(cfg.CacheSBTTL, logger)
+	loader.CMS = cms
 	loader.MonitorEnabled = cfg.CacheSBMonitor
 	loader.SelectFallback = cfg.CacheSBSelectFallback
 	loader.EndpointOrder = cfg.SBEndpointOrder
 	loader.FIPEnabled = cfg.FIPEnabled
 	loader.OmitVIFs = !cfg.VMPortsEnabled && !cfg.FIPEnabled && !cfg.OfPortStatsEnabled
+	loader.NeedPortMAC = cfg.VMPortsEnabled && cms.Name() == "none"
 	if cfg.CacheSBMonitor && cfg.OvnNB != "" {
 		// The monitor fast path (and the replica itself) is skipped when NB
 		// endpoints are configured — the NB router-port map is only built by
@@ -160,12 +175,13 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 		cfg:            cfg,
 		logger:         logger,
 		debug:          cfg.LogLevel == "debug",
+		cms:            cms,
 		loader:         loader,
 		failingSources: map[string]bool{},
 
 		up: prometheus.NewDesc("ovn_port_metrics_up",
 			"1 if the last scrape of the section succeeded.",
-			[]string{"chassis", "kind"}, nil),
+			[]string{"chassis", "section"}, nil),
 		scrapeDur: prometheus.NewDesc("ovn_port_metrics_scrape_duration_seconds",
 			"Duration of the last scrape cycle.", []string{"chassis"}, nil),
 		lastScrape: prometheus.NewDesc("ovn_port_metrics_last_scrape_timestamp_seconds",
@@ -173,7 +189,7 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 		phaseDur: prometheus.NewDesc("ovn_port_metrics_phase_duration_seconds",
 			"Duration of the last scrape cycle phase (how heavy each step is).",
 			[]string{"chassis", "phase"}, nil),
-		flowsSeen: prometheus.NewDesc("ovn_port_metrics_flows",
+		flowsSeen: prometheus.NewDesc("ovn_port_metrics_dumped_flows",
 			"Number of OpenFlow flows fetched in the last dump (heaviness of the OF dump).",
 			[]string{"chassis", "table"}, nil),
 		sbObjects: prometheus.NewDesc("ovn_port_metrics_sb_objects",
@@ -181,13 +197,13 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 			[]string{"chassis", "type"}, nil),
 		seriesEmit: prometheus.NewDesc("ovn_port_metrics_series_emitted",
 			"Number of metric series emitted for the section in the last cycle.",
-			[]string{"chassis", "kind"}, nil),
-		cacheHits: prometheus.NewDesc("ovn_port_metrics_cache_hits_total",
+			[]string{"chassis", "section"}, nil),
+		cacheHits: prometheus.NewDesc("ovn_port_metrics_sb_cache_hits_total",
 			"Cumulative SB cache hits.",
-			[]string{"chassis", "cache"}, nil),
-		cacheMiss: prometheus.NewDesc("ovn_port_metrics_cache_misses_total",
+			[]string{"chassis"}, nil),
+		cacheMiss: prometheus.NewDesc("ovn_port_metrics_sb_cache_misses_total",
 			"Cumulative SB cache misses (refreshes).",
-			[]string{"chassis", "cache"}, nil),
+			[]string{"chassis"}, nil),
 		sbAge: prometheus.NewDesc("ovn_port_metrics_sb_age_seconds",
 			"Age of the loaded OVN SB snapshot; grows monotonically while SB refreshes fail (enrichment is stale even when up=1).",
 			[]string{"chassis"}, nil),
@@ -213,15 +229,21 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 			"Bytes forwarded through the OVN logical port (counter; resets on ovn-controller restart and on logical flow re-creation, e.g. after OVN config changes - expect rate spikes there).",
 			[]string{"kind", "chassis", "router", "port", "network", "direction"}, nil),
 		// Cheap rollups of the per-port families for fleet-level dashboards:
-		// one series per router (kind="router") / per chassis (kind="vm") and
-		// direction instead of one per port. Overview panels read these
-		// instead of scanning the per-port families.
-		nodePkts: prometheus.NewDesc("ovn_traffic_packets_total",
-			"Packets forwarded through logical objects of the chassis, aggregated per object: kind=router sums all traffic of one logical router, kind=vm sums all local VIF traffic of the chassis (counter; NOTE: unlike the per-port families, a reset of ONE member port drops the whole rollup series and rate() compensates the full drop as a reset, amplifying the spike by the number of member ports). kind=router series are gated by --traffic.chassis-rollup.",
-			[]string{"kind", "chassis", "router", "direction"}, nil),
-		nodeByts: prometheus.NewDesc("ovn_traffic_bytes_total",
-			"Bytes forwarded through logical objects of the chassis, aggregated per object: kind=router sums all traffic of one logical router, kind=vm sums all local VIF traffic of the chassis (counter; NOTE: unlike the per-port families, a reset of ONE member port drops the whole rollup series and rate() compensates the full drop as a reset, amplifying the spike by the number of member ports). kind=router series are gated by --traffic.chassis-rollup.",
-			[]string{"kind", "chassis", "router", "direction"}, nil),
+		// one series per (router, direction) for routers (gated by
+		// --traffic.chassis-rollup) and one per (chassis, direction) for local
+		// VM VIFs.
+		routerPkts: prometheus.NewDesc("ovn_router_traffic_packets_total",
+			"Packets forwarded through OVN logical routers on the chassis, aggregated per router and direction (counter; NOTE: unlike ovn_port_traffic_*, a reset of ONE member port drops the whole rollup series and rate() compensates the full drop as a reset, amplifying the spike by the number of member ports). Gated by --traffic.chassis-rollup.",
+			[]string{"chassis", "router", "direction"}, nil),
+		routerByts: prometheus.NewDesc("ovn_router_traffic_bytes_total",
+			"Bytes forwarded through OVN logical routers on the chassis, aggregated per router and direction (counter; NOTE: unlike ovn_port_traffic_*, a reset of ONE member port drops the whole rollup series and rate() compensates the full drop as a reset, amplifying the spike by the number of member ports). Gated by --traffic.chassis-rollup.",
+			[]string{"chassis", "router", "direction"}, nil),
+		vmChassisPkts: prometheus.NewDesc("ovn_chassis_vm_traffic_packets_total",
+			"Packets forwarded through all local VM (VIF) ports of the chassis, aggregated per direction (counter; NOTE: unlike ovn_port_traffic_*, a reset of ONE member port drops the whole rollup series and rate() compensates the full drop as a reset, amplifying the spike by the number of member ports). Emitted whenever --vm-ports.enabled=true.",
+			[]string{"chassis", "direction"}, nil),
+		vmChassisByts: prometheus.NewDesc("ovn_chassis_vm_traffic_bytes_total",
+			"Bytes forwarded through all local VM (VIF) ports of the chassis, aggregated per direction (counter; NOTE: unlike ovn_port_traffic_*, a reset of ONE member port drops the whole rollup series and rate() compensates the full drop as a reset, amplifying the spike by the number of member ports). Emitted whenever --vm-ports.enabled=true.",
+			[]string{"chassis", "direction"}, nil),
 		// Network-tier rollups of the same families: one series per
 		// (kind, network, direction) instead of per port / per object.
 		// Aggregated in the SAME single pass as the per-port and per-object
@@ -232,25 +254,25 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 		netByts: prometheus.NewDesc("ovn_network_traffic_bytes_total",
 			"Bytes forwarded through OVN logical networks of the chassis, aggregated per network and direction: kind=router sums the logical-router traffic of one network, kind=vm sums the local VIF traffic of one network (counter; NOTE: unlike the per-port families, a reset of ONE member port drops the whole rollup series and rate() compensates the full drop as a reset, amplifying the spike by the number of member ports). Gated by --traffic.chassis-rollup.",
 			[]string{"kind", "chassis", "network", "direction"}, nil),
-		info: prometheus.NewDesc("ovn_port_info",
-			"OVN logical port metadata (value always 1).",
-			[]string{"kind", "chassis", "router", "port", "network", "ext_gw", "project_id", "device_id", "fip", "addresses"}, nil),
+		routerInfo: prometheus.NewDesc("ovn_router_port_info",
+			"OVN logical router port metadata (value always 1). ext_gw is included when --cms=openstack.",
+			append([]string{"chassis", "router", "port", "network", "addresses"}, cms.RouterPortInfoLabels()...), nil),
+		vmInfo: prometheus.NewDesc("ovn_vm_port_info",
+			"OVN VM (VIF) logical port metadata (value always 1). project_id, device_id, and fip are included when --cms=openstack.",
+			append([]string{"chassis", "port", "network", "addresses"}, cms.VMPortInfoLabels()...), nil),
 		// Per-FIP families (documented in the config flag help and
 		// docs/architecture.md): single distributed router-vantage mode.
 		fipInfo: prometheus.NewDesc("ovn_fip_info",
 			"Floating IP entry point inventory (value always 1): the FIP (SB "+
 				"Logical_Flow dnat+snat flow pair — the materialized NB NAT "+
 				"dnat_and_snat rule), the router it lives on and the port currently "+
-				"bound to it. entry_kind classifies the entry point: \"lb\" for an "+
-				"octavia load balancer VIP port (device_id carries the LB id), \"vm\" "+
-				"for a tenant VIF (keepalived/VIP entry points appear as \"vm\" — "+
-				"allowed_address_pairs are not represented in OVN), \"\" otherwise. "+
-				"Every chassis reports only its own bound ports, so the fleet-wide union "+
-				"covers each entry point once; aggregate info with max/count, never sum. "+
-				"Labels come from neutron external_ids and are EMPTY on non-OpenStack OVN. "+
-				"Gate: --traffic.fip.",
-			[]string{"chassis", "project", "router", "fip", "logical_ip", "port", "port_name", "entry_kind", "device_id"}, nil),
-		fipRPkts: prometheus.NewDesc("ovn_fip_router_traffic_packets_total",
+				"bound to it. Every chassis reports only its own bound ports, so the "+
+				"fleet-wide union covers each entry point once; aggregate info with "+
+				"max/count, never sum. When --cms=openstack, includes project_id, "+
+				"port_name, entry_kind (\"lb\" for Octavia VIP, \"vm\" for tenant "+
+				"VIF, \"\" otherwise), and device_id. Gate: --traffic.fip.",
+			append([]string{"chassis", "router", "fip", "logical_ip", "port"}, cms.FIPInfoLabels()...), nil),
+		fipPkts: prometheus.NewDesc("ovn_fip_traffic_packets_total",
 			"Packets hitting the FIP's router-pipeline flows — the exact north-south "+
 				"traffic at the termination point, independent of where the FIP is bound "+
 				"(including the keepalived case). direction=ingress: flows in the FIP "+
@@ -267,15 +289,15 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 				"the DVR leg — so the fleet total for a FIP is `sum by (fip)` across "+
 				"chassis (each packet passes exactly one realization). Counter; "+
 				"resets when northd recomputes the flows (FIP rebind, OVN config change, "+
-				"ovn-controller restart) — expect rate() reset spikes there. project is "+
-				"resolved via the bound port and EMPTY on non-OpenStack OVN. Never SUM "+
+				"ovn-controller restart) — expect rate() reset spikes there. project_id "+
+				"is resolved via the bound port when --cms=openstack. Never SUM "+
 				"directions; never SUM with the per-port families — traffic overlaps. "+
 				"Gate: --traffic.fip.",
-			[]string{"chassis", "project", "router", "fip", "direction"}, nil),
-		fipRByts: prometheus.NewDesc("ovn_fip_router_traffic_bytes_total",
+			append([]string{"chassis", "router", "fip", "direction"}, cms.FIPTrafficLabels()...), nil),
+		fipByts: prometheus.NewDesc("ovn_fip_traffic_bytes_total",
 			"Bytes hitting the FIP's router-pipeline flows — see "+
-				"ovn_fip_router_traffic_packets_total for the full semantics.",
-			[]string{"chassis", "project", "router", "fip", "direction"}, nil),
+				"ovn_fip_traffic_packets_total for the full semantics.",
+			append([]string{"chassis", "router", "fip", "direction"}, cms.FIPTrafficLabels()...), nil),
 
 		bridgePkts: prometheus.NewDesc("ovn_bridge_flow_packets_total",
 			"Total packets seen by all flows of the bridge (OFPST_AGGREGATE, all tables).",
@@ -304,14 +326,14 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 		help string
 		get  func(ofclient.PortStat) uint64
 	}{
-		{"ovn_interface_receive_packets_total", "Packets received by the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.RxPackets }},
-		{"ovn_interface_transmit_packets_total", "Packets transmitted by the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.TxPackets }},
-		{"ovn_interface_receive_bytes_total", "Bytes received by the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.RxBytes }},
-		{"ovn_interface_transmit_bytes_total", "Bytes transmitted by the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.TxBytes }},
-		{"ovn_interface_receive_dropped_total", "Packets dropped by the bridge port on receive (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.RxDropped }},
-		{"ovn_interface_transmit_dropped_total", "Packets dropped by the bridge port on transmit (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.TxDropped }},
-		{"ovn_interface_receive_errors_total", "Receive errors of the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.RxErrors }},
-		{"ovn_interface_transmit_errors_total", "Transmit errors of the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.TxErrors }},
+		{"ovn_bridge_port_receive_packets_total", "Packets received by the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.RxPackets }},
+		{"ovn_bridge_port_transmit_packets_total", "Packets transmitted by the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.TxPackets }},
+		{"ovn_bridge_port_receive_bytes_total", "Bytes received by the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.RxBytes }},
+		{"ovn_bridge_port_transmit_bytes_total", "Bytes transmitted by the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.TxBytes }},
+		{"ovn_bridge_port_receive_dropped_total", "Packets dropped by the bridge port on receive (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.RxDropped }},
+		{"ovn_bridge_port_transmit_dropped_total", "Packets dropped by the bridge port on transmit (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.TxDropped }},
+		{"ovn_bridge_port_receive_errors_total", "Receive errors of the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.RxErrors }},
+		{"ovn_bridge_port_transmit_errors_total", "Transmit errors of the bridge port (OFPST_PORT).", func(p ofclient.PortStat) uint64 { return p.TxErrors }},
 	}
 	for _, c := range ifaceCounters {
 		e.ifaceStats = append(e.ifaceStats, ifaceStatDesc{
@@ -371,14 +393,17 @@ func (e *Exporter) Describe(ch chan<- *prometheus.Desc) {
 	ch <- e.sbEndpoint
 	ch <- e.trafficPkts
 	ch <- e.trafficByts
-	ch <- e.nodePkts
-	ch <- e.nodeByts
+	ch <- e.routerPkts
+	ch <- e.routerByts
+	ch <- e.vmChassisPkts
+	ch <- e.vmChassisByts
 	ch <- e.netPkts
 	ch <- e.netByts
-	ch <- e.info
+	ch <- e.routerInfo
+	ch <- e.vmInfo
 	ch <- e.fipInfo
-	ch <- e.fipRPkts
-	ch <- e.fipRByts
+	ch <- e.fipPkts
+	ch <- e.fipByts
 	ch <- e.bridgePkts
 	ch <- e.bridgeByts
 	ch <- e.bridgeFlows
@@ -646,9 +671,9 @@ func (e *Exporter) emitScrape(ch chan<- prometheus.Metric, res *scrapeResult) {
 	ch <- prometheus.MustNewConstMetric(e.scrapeDur, prometheus.GaugeValue, res.durScrape, chassis)
 	ch <- prometheus.MustNewConstMetric(e.lastScrape, prometheus.GaugeValue, float64(time.Now().Unix()), chassis)
 	ch <- prometheus.MustNewConstMetric(e.cacheHits, prometheus.CounterValue,
-		float64(e.loader.SBHits()), chassis, "sb")
+		float64(e.loader.SBHits()), chassis)
 	ch <- prometheus.MustNewConstMetric(e.cacheMiss, prometheus.CounterValue,
-		float64(e.loader.SBMisses()), chassis, "sb")
+		float64(e.loader.SBMisses()), chassis)
 	// SB snapshot freshness and monitor health: the age grows monotonically
 	// on the stale-serve path (the fallback does not refresh the load
 	// timestamp), so it flags stale enrichment even when the sections
@@ -793,23 +818,23 @@ func (e *Exporter) emitScrape(ch chan<- prometheus.Metric, res *scrapeResult) {
 	}
 
 	// Per-FIP entry points: the single distributed router-vantage mode
-	// (kind "fip-router"). Section layout mirrors the port sections: a
+	// (section "fip"). Section layout mirrors the port sections: a
 	// disabled section emits nothing, a degraded one reports up=0 with
 	// its traffic series absent. A detection that finds no FIP flows
 	// realized on THIS chassis is healthy (up=1, traffic series absent —
 	// see fipDetect's NoMatches handling).
 	if e.cfg.FIPEnabled {
 		if res.fipROK {
-			ch <- prometheus.MustNewConstMetric(e.up, prometheus.GaugeValue, 1, chassis, "fip-router")
+			ch <- prometheus.MustNewConstMetric(e.up, prometheus.GaugeValue, 1, chassis, "fip")
 		} else {
-			ch <- prometheus.MustNewConstMetric(e.up, prometheus.GaugeValue, 0, chassis, "fip-router")
+			ch <- prometheus.MustNewConstMetric(e.up, prometheus.GaugeValue, 0, chassis, "fip")
 		}
 	}
 	e.warnFIPInventoryEmpty(res)
 	if res.st != nil && e.cfg.FIPEnabled && res.fipROK {
 		n := e.emitFIPRouter(ch, res, chassis)
 		n += e.emitFIPInfo(ch, res, chassis)
-		ch <- prometheus.MustNewConstMetric(e.seriesEmit, prometheus.GaugeValue, float64(n), chassis, "fip-router")
+		ch <- prometheus.MustNewConstMetric(e.seriesEmit, prometheus.GaugeValue, float64(n), chassis, "fip")
 	}
 
 	// Supplementary bridge statistics: failures here do not degrade the
@@ -819,7 +844,7 @@ func (e *Exporter) emitScrape(ch chan<- prometheus.Metric, res *scrapeResult) {
 	}
 	if len(res.portStats) > 0 {
 		n := e.emitPortStats(ch, res)
-		ch <- prometheus.MustNewConstMetric(e.seriesEmit, prometheus.GaugeValue, float64(n), chassis, "interface")
+		ch <- prometheus.MustNewConstMetric(e.seriesEmit, prometheus.GaugeValue, float64(n), chassis, "bridge_port")
 	}
 	if e.cfg.InternalPortsEnabled {
 		n := 0
@@ -1091,7 +1116,7 @@ func (e *Exporter) scrape() *scrapeResult {
 		// read independent of the OF session and must keep flowing.
 		// Both traffic sections must be gated on EITHER being enabled:
 		// with only the vm section on, its flows0 could never be fetched,
-		// so up{kind="vm"}=1 would be a lie.
+		// so up{section="vm"}=1 would be a lie.
 		// Distinct error keys per OF failure surface: a single shared "of"
 		// key would let the last writer mask earlier failures (only one
 		// scrape_errors_total increment instead of one per broken source).
@@ -1467,11 +1492,10 @@ func (e *Exporter) chassisLabel(res *scrapeResult) string {
 	return "unknown"
 }
 
-// portNetwork resolves the neutron network label for a port binding via the
+// portNetwork resolves the network label for a port binding via the
 // peer logical-switch datapath (state.RouterPortNetwork), keeping the
-// traffic-series network label in the same label space as the VM-side
-// ovn_port_info network (DisplayName of the switch datapath); the port's own
-// neutron:network_name external id is only a fallback.
+// traffic-series network label in the same label space as ovn_vm_port_info
+// network (DisplayName of the switch datapath).
 func portNetwork(p *state.Port, st *state.State) string {
 	return st.RouterPortNetwork(p)
 }
@@ -1544,10 +1568,10 @@ func (e *Exporter) emitRouter(ch chan<- prometheus.Metric, res *scrapeResult) in
 	n := len(agg) * 2
 	if e.cfg.TrafficChassisRollup {
 		for k, v := range nodeAgg {
-			ch <- prometheus.MustNewConstMetric(e.nodePkts, prometheus.CounterValue, v[0],
-				"router", chassis, k[0], k[1])
-			ch <- prometheus.MustNewConstMetric(e.nodeByts, prometheus.CounterValue, v[1],
-				"router", chassis, k[0], k[1])
+			ch <- prometheus.MustNewConstMetric(e.routerPkts, prometheus.CounterValue, v[0],
+				chassis, k[0], k[1])
+			ch <- prometheus.MustNewConstMetric(e.routerByts, prometheus.CounterValue, v[1],
+				chassis, k[0], k[1])
 		}
 		for k, v := range netAgg {
 			ch <- prometheus.MustNewConstMetric(e.netPkts, prometheus.CounterValue, v[0],
@@ -1613,7 +1637,7 @@ func (e *Exporter) emitRouterInfo(ch chan<- prometheus.Metric, res *scrapeResult
 					p = peer
 				}
 			}
-			k := routerPortKey{router: state.DisplayName(dp), port: name}
+			k := routerPortKey{router: res.st.DisplayName(dp), port: name}
 			c := routerInfoCand{name: name, uuid: p.UUID, p: p, dp: dp}
 			if prev, ok := best[k]; !ok || wins(c, prev) {
 				best[k] = c
@@ -1621,12 +1645,16 @@ func (e *Exporter) emitRouterInfo(ch chan<- prometheus.Metric, res *scrapeResult
 		}
 	}
 	for _, c := range best {
-		ch <- prometheus.MustNewConstMetric(e.info, prometheus.GaugeValue, 1,
-			"router", chassis, state.DisplayName(c.dp), c.name,
+		vals := make([]string, 0, 5+len(e.cms.RouterPortInfoLabels()))
+		vals = append(vals,
+			chassis,
+			res.st.DisplayName(c.dp),
+			c.name,
 			res.st.RouterPortNetwork(c.p),
-			strings.ToLower(c.p.ExternalIDs["neutron:is_ext_gw"]),
-			"", "", "",
-			strings.Join(res.st.RouterPortAddresses(c.p), ","))
+			strings.Join(res.st.RouterPortAddresses(c.p), ","),
+		)
+		vals = append(vals, e.cms.RouterPortInfoValues(c.p)...)
+		ch <- prometheus.MustNewConstMetric(e.routerInfo, prometheus.GaugeValue, 1, vals...)
 	}
 	return len(best)
 }
@@ -1651,7 +1679,7 @@ func deliversLocally(st *state.State, p *state.Port, f ofclient.FlowStat) bool {
 // DB snapshot fall back to "ofport:<N>". Logical identity is attached where
 // resolvable: VIF taps via iface-id, localnet-derived patch interfaces via
 // their Port_Binding — the port label carries the logical port name and the
-// network label the neutron network, which lets dashboards join drops to
+// network label the logical switch display name, which lets dashboards join drops to
 // routed segments (logical router ports have no OVS interfaces in OVN
 // 26.03; datapaths are consolidated into one pipeline). Counters reported
 // as all-ones by ovs-vswitchd mean "unsupported for this port type"
@@ -1685,7 +1713,7 @@ func (e *Exporter) emitPortStats(ch chan<- prometheus.Metric, res *scrapeResult)
 					if p := res.st.PortByName[ifaceID]; p != nil {
 						portLabel = p.LogicalPort
 						if dp := res.st.Datapaths[p.DPKey]; dp != nil {
-							networkLabel = state.DisplayName(dp)
+							networkLabel = res.st.DisplayName(dp)
 						}
 					}
 				} else {
@@ -1695,7 +1723,7 @@ func (e *Exporter) emitPortStats(ch chan<- prometheus.Metric, res *scrapeResult)
 				if pb := patchIf[name]; pb != nil {
 					portLabel = pb.LogicalPort
 					if dp := res.st.Datapaths[pb.DPKey]; dp != nil {
-						networkLabel = state.DisplayName(dp)
+						networkLabel = res.st.DisplayName(dp)
 					}
 				}
 			}
@@ -1730,7 +1758,7 @@ func (e *Exporter) emitPortStats(ch chan<- prometheus.Metric, res *scrapeResult)
 // type does not report the counter" (geneve vports report no drops), while
 // a false 0 would be indistinguishable from a healthy device. VM taps are
 // not emitted here (they carry iface-id and are covered by the logical
-// ovn_interface_* metrics). Returns the emitted series count.
+// ovn_bridge_port_* metrics). Returns the emitted series count.
 func (e *Exporter) emitInternalIfaceStats(ch chan<- prometheus.Metric, res *scrapeResult, chassis string) int {
 	src := res.st
 	if src == nil {
@@ -1817,7 +1845,7 @@ func (e *Exporter) emitVM(ch chan<- prometheus.Metric, res *scrapeResult) int {
 		if !ok || !deliversLocally(res.st, p, f) {
 			continue
 		}
-		k := aggKey{port: p.LogicalPort, network: state.DisplayName(dp), direction: "ingress"}
+		k := aggKey{port: p.LogicalPort, network: res.st.DisplayName(dp), direction: "ingress"}
 		v := agg[k]
 		v[0] += float64(f.PacketCount)
 		v[1] += float64(f.ByteCount)
@@ -1854,7 +1882,7 @@ func (e *Exporter) emitVM(ch chan<- prometheus.Metric, res *scrapeResult) int {
 		if !ok {
 			continue
 		}
-		k := aggKey{port: p.LogicalPort, network: state.DisplayName(dp), direction: "egress"}
+		k := aggKey{port: p.LogicalPort, network: res.st.DisplayName(dp), direction: "egress"}
 		v := agg[k]
 		v[0] += float64(f.PacketCount)
 		v[1] += float64(f.ByteCount)
@@ -1880,10 +1908,10 @@ func (e *Exporter) emitVM(ch chan<- prometheus.Metric, res *scrapeResult) int {
 			"vm", chassis, "", k.port, k.network, k.direction)
 	}
 	for dir, v := range nodeAgg {
-		ch <- prometheus.MustNewConstMetric(e.nodePkts, prometheus.CounterValue, v[0],
-			"vm", chassis, "", dir)
-		ch <- prometheus.MustNewConstMetric(e.nodeByts, prometheus.CounterValue, v[1],
-			"vm", chassis, "", dir)
+		ch <- prometheus.MustNewConstMetric(e.vmChassisPkts, prometheus.CounterValue, v[0],
+			chassis, dir)
+		ch <- prometheus.MustNewConstMetric(e.vmChassisByts, prometheus.CounterValue, v[1],
+			chassis, dir)
 	}
 	n := len(agg)*2 + len(nodeAgg)*2
 	if e.cfg.TrafficChassisRollup {
@@ -1906,11 +1934,9 @@ func (e *Exporter) emitVMInfo(ch chan<- prometheus.Metric, res *scrapeResult, ch
 	// SB churn (LSP delete/recreate) can transiently duplicate logical_port
 	// across rows; a duplicate label set would reject the whole scrape, so
 	// keep exactly one row per port — DETERMINISTICALLY: the PortByUUID
-	// map iteration order must not decide the winner, or the external_ids
-	// labels (project_id/device_id/fip) would flap between scrapes as the
-	// churn rows come and go. Preference: the row carrying a neutron
-	// device_id (the bound/recreated row), then the lowest UUID as a
-	// stable tiebreak.
+	// map iteration order must not decide the winner, or the labels
+	// would flap between scrapes as the churn rows come and go. Preference:
+	// CMS-specific tiebreak via e.cms.PreferVMInfoPort, then the lowest UUID.
 	type vmInfoCand struct {
 		uuid string
 		p    *state.Port
@@ -1918,10 +1944,8 @@ func (e *Exporter) emitVMInfo(ch chan<- prometheus.Metric, res *scrapeResult, ch
 	}
 	best := map[string]vmInfoCand{}
 	wins := func(a, b vmInfoCand) bool { // does a win over b?
-		aDev := a.p.ExternalIDs["neutron:device_id"] != ""
-		bDev := b.p.ExternalIDs["neutron:device_id"] != ""
-		if aDev != bDev {
-			return aDev
+		if cmp := e.cms.PreferVMInfoPort(a.p, b.p); cmp != 0 {
+			return cmp > 0
 		}
 		return a.uuid < b.uuid
 	}
@@ -1940,48 +1964,18 @@ func (e *Exporter) emitVMInfo(ch chan<- prometheus.Metric, res *scrapeResult, ch
 	}
 	n := 0
 	for _, c := range best {
-		ch <- prometheus.MustNewConstMetric(e.info, prometheus.GaugeValue, 1,
-			"vm", chassis, "", c.p.LogicalPort, state.DisplayName(c.dp),
-			"",
-			c.p.ExternalIDs["neutron:project_id"],
-			c.p.ExternalIDs["neutron:device_id"],
-			c.p.ExternalIDs["neutron:port_fip"],
-			strings.Join(state.PortAddresses(c.p), ","))
+		vals := make([]string, 0, 4+len(e.cms.VMPortInfoLabels()))
+		vals = append(vals,
+			chassis,
+			c.p.LogicalPort,
+			res.st.DisplayName(c.dp),
+			strings.Join(res.st.PortAddresses(c.p), ","),
+		)
+		vals = append(vals, e.cms.VMPortInfoValues(c.p)...)
+		ch <- prometheus.MustNewConstMetric(e.vmInfo, prometheus.GaugeValue, 1, vals...)
 		n++
 	}
 	return n
-}
-
-// entryKind classifies a port binding by its neutron device_owner: "lb" for
-// octavia load balancer ports (VIP / amphora — the device_id is the LB id),
-// "vm" for tenant VIFs, "" otherwise (including every non-OpenStack
-// landscape, where the external_ids are absent entirely). Matching is
-// case-insensitive: octavia writes the owner as "Octavia" (capital O) into
-// the SB external_ids (empirically verified).
-func entryKind(deviceOwner string) string {
-	owner := strings.ToLower(strings.TrimSpace(deviceOwner))
-	switch {
-	case strings.HasPrefix(owner, "octavia"):
-		return "lb"
-	case strings.HasPrefix(owner, "compute:"):
-		return "vm"
-	}
-	return ""
-}
-
-// fipProject resolves the project label of a FIP via its bound port
-// candidates (neutron:project_id of the first workload candidate that carries one).
-// Empty on non-OpenStack landscapes and for unassociated FIPs.
-func fipProject(st *state.State, fip state.FIP) string {
-	for _, p := range st.FIPPortCandidates(fip) {
-		if p.Type != "" && p.Type != "virtual" {
-			continue
-		}
-		if proj := p.ExternalIDs["neutron:project_id"]; proj != "" {
-			return proj
-		}
-	}
-	return ""
 }
 
 func hasLogicalRouterDP(st *state.State) bool {
@@ -1995,8 +1989,8 @@ func hasLogicalRouterDP(st *state.State) bool {
 
 // warnFIPInventoryEmpty guards against the silent parser degradation: the
 // strict SB Logical_Flow parser yields zero FIPs if a future OVN changes the
-// northd action or match formats, while up{kind="fip-router"} stays 1 (it
-// reflects OF/SB health only) and series_emitted{kind="fip-router"} merely
+// northd action or match formats, while up{section="fip"} stays 1 (it
+// reflects OF/SB health only) and series_emitted{section="fip"} merely
 // drops to 0 — nothing would log it. The design plan promised "0 FIP + warn
 // (no quiet degradation)", so the condition (flag on, section healthy, empty
 // inventory) logs a WARN — deduped to once per episode (fipEmptyRecovered
@@ -2049,7 +2043,7 @@ func (e *Exporter) warnFIPInventoryEmpty(res *scrapeResult) {
 // point once, mirroring emitVMInfo). FIPs whose logical address is not
 // carried by any local port are reported by the chassis where their port
 // lives; an unassociated FIP has no port and emits nothing here.
-// Virtual VIP ports (octavia / keepalived) are never bound themselves:
+// Virtual VIP ports (e.g. Octavia / keepalived) are never bound themselves:
 // they are reported from the chassis that realizes them (the virtual
 // binding's chassis column, else the first bound parent), so the union
 // still covers them exactly once.
@@ -2082,16 +2076,16 @@ func (e *Exporter) emitFIPInfo(ch chan<- prometheus.Metric, res *scrapeResult, c
 				continue
 			}
 			seen[k] = true
-			ch <- prometheus.MustNewConstMetric(e.fipInfo, prometheus.GaugeValue, 1,
+			vals := make([]string, 0, 5+len(e.cms.FIPInfoLabels()))
+			vals = append(vals,
 				chassis,
-				p.ExternalIDs["neutron:project_id"],
 				fip.RouterName,
 				fip.ExternalIP,
 				fip.LogicalIP,
 				p.LogicalPort,
-				p.ExternalIDs["neutron:port_name"],
-				entryKind(p.ExternalIDs["neutron:device_owner"]),
-				p.ExternalIDs["neutron:device_id"])
+			)
+			vals = append(vals, e.cms.FIPInfoValues(p)...)
+			ch <- prometheus.MustNewConstMetric(e.fipInfo, prometheus.GaugeValue, 1, vals...)
 			n++
 		}
 	}
@@ -2120,15 +2114,22 @@ func (e *Exporter) emitFIPInfo(ch chan<- prometheus.Metric, res *scrapeResult, c
 // window are never emitted as FIP traffic. Returns the emitted series count.
 func (e *Exporter) emitFIPRouter(ch chan<- prometheus.Metric, res *scrapeResult, chassis string) int {
 	type fipKey struct {
-		router, project, fip, direction string
+		router, fip, direction, cmsKey string
 	}
-	agg := map[fipKey][2]float64{}
-	// projects is resolved once per FIP up front (a full FIPPortCandidates
-	// walk inside the loop below would be O(flows×FIPs)); indexed by the
-	// FIP inventory index.
-	projects := make([]string, len(res.st.FIPs))
+	type fipAgg struct {
+		pkts, byts float64
+		cmsVals    []string
+	}
+	agg := map[fipKey]fipAgg{}
+	// CMS traffic values are resolved once per FIP up front (a full
+	// FIPPortCandidates walk inside the loop below would be O(flows*FIPs));
+	// indexed by the FIP inventory index.
+	cmsValsByFIP := make([][]string, len(res.st.FIPs))
+	cmsKeysByFIP := make([]string, len(res.st.FIPs))
 	for i, fip := range res.st.FIPs {
-		projects[i] = fipProject(res.st, fip)
+		vals := e.cms.FIPTrafficValues(res.st, fip)
+		cmsValsByFIP[i] = vals
+		cmsKeysByFIP[i] = strings.Join(vals, "\x00")
 	}
 	count := func(flows []ofclient.FlowStat, direction string) {
 		ingress := direction == "ingress"
@@ -2147,13 +2148,16 @@ func (e *Exporter) emitFIPRouter(ch chan<- prometheus.Metric, res *scrapeResult,
 				}
 				k := fipKey{
 					router:    fip.RouterName,
-					project:   projects[idx],
 					fip:       fip.ExternalIP,
 					direction: direction,
+					cmsKey:    cmsKeysByFIP[idx],
 				}
 				v := agg[k]
-				v[0] += float64(f.PacketCount)
-				v[1] += float64(f.ByteCount)
+				v.pkts += float64(f.PacketCount)
+				v.byts += float64(f.ByteCount)
+				if v.cmsVals == nil {
+					v.cmsVals = cmsValsByFIP[idx]
+				}
 				agg[k] = v
 			}
 		}
@@ -2161,10 +2165,11 @@ func (e *Exporter) emitFIPRouter(ch chan<- prometheus.Metric, res *scrapeResult,
 	count(res.fipDnat, "ingress")
 	count(res.fipSnat, "egress")
 	for k, v := range agg {
-		ch <- prometheus.MustNewConstMetric(e.fipRPkts, prometheus.CounterValue, v[0],
-			chassis, k.project, k.router, k.fip, k.direction)
-		ch <- prometheus.MustNewConstMetric(e.fipRByts, prometheus.CounterValue, v[1],
-			chassis, k.project, k.router, k.fip, k.direction)
+		vals := make([]string, 0, 4+len(v.cmsVals))
+		vals = append(vals, chassis, k.router, k.fip, k.direction)
+		vals = append(vals, v.cmsVals...)
+		ch <- prometheus.MustNewConstMetric(e.fipPkts, prometheus.CounterValue, v.pkts, vals...)
+		ch <- prometheus.MustNewConstMetric(e.fipByts, prometheus.CounterValue, v.byts, vals...)
 	}
 	return len(agg) * 2
 }

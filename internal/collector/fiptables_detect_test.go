@@ -993,7 +993,7 @@ func TestFIPAutoDetectSingleTableUpgrade2403To2603(t *testing.T) {
 
 // TestFIPNoMatchesHealthy pins the healthy no-local-FIP contract with
 // backoff: a non-empty SB inventory with zero FIP-shaped flows realized on
-// this chassis is NOT a degradation — up{kind="fip-router"} stays 1, no fip
+// this chassis is NOT a degradation — up{section="fip"} stays 1, no fip
 // traffic series exist, the warn fires once per episode, immediate scrapes
 // skip OFPTT_ALL during probe backoff, and once the cooldown expires (or
 // pipeline tables activate) detection succeeds and resumes emission.
@@ -1040,7 +1040,7 @@ func TestFIPNoMatchesHealthy(t *testing.T) {
 		t.Fatalf("all-tables dumps across 3 immediate scrapes = %d, want 1 (backed off)", n)
 	}
 
-	// Collect-level: up{kind="fip-router"}=1, no fip traffic series, and
+	// Collect-level: up{section="fip"}=1, no fip traffic series, and
 	// the emit path stays registry-clean across the backed-off episode.
 	reg := prometheus.NewRegistry()
 	if err := reg.Register(e); err != nil {
@@ -1052,29 +1052,29 @@ func TestFIPNoMatchesHealthy(t *testing.T) {
 	}
 	sawUp := false
 	for _, mf := range mfs {
-		if mf.GetName() == "ovn_fip_router_traffic_packets_total" || mf.GetName() == "ovn_fip_router_traffic_bytes_total" {
+		if mf.GetName() == "ovn_fip_traffic_packets_total" || mf.GetName() == "ovn_fip_traffic_bytes_total" {
 			t.Errorf("no fip traffic series may be emitted on a NoMatches scrape, got %s", mf.GetName())
 		}
 		if mf.GetName() != "ovn_port_metrics_up" {
 			continue
 		}
 		for _, m := range mf.GetMetric() {
-			var kind string
+			var section string
 			for _, lp := range m.GetLabel() {
-				if lp.GetName() == "kind" {
-					kind = lp.GetValue()
+				if lp.GetName() == "section" {
+					section = lp.GetValue()
 				}
 			}
-			if kind == "fip-router" {
+			if section == "fip" {
 				sawUp = true
 				if m.GetGauge().GetValue() != 1 {
-					t.Errorf("up{kind=\"fip-router\"} = %v, want 1 on a NoMatches scrape", m.GetGauge().GetValue())
+					t.Errorf("up{section=\"fip\"} = %v, want 1 on a NoMatches scrape", m.GetGauge().GetValue())
 				}
 			}
 		}
 	}
 	if !sawUp {
-		t.Fatal("up{kind=\"fip-router\"} must be emitted with value 1 on a NoMatches scrape")
+		t.Fatal("up{section=\"fip\"} must be emitted with value 1 on a NoMatches scrape")
 	}
 
 	// Recovery after backoff window expires: pipeline appears; no second warn, series resume.
@@ -1138,9 +1138,9 @@ func TestFIPDetectBackoffAndTableStatsReset(t *testing.T) {
 
 // TestFIPColdStartEmptyInventoryHealthy pins the cold-start contract: a
 // legitimately FIP-free landscape with --traffic.fip must NOT degrade the
-// fip-router section. The first scrape runs one all-tables dump, detects
+// fip section. The first scrape runs one all-tables dump, detects
 // the empty inventory (fipDetectNoInventory) and keeps the section healthy
-// (up{kind="fip-router"}=1 — it reflects OF/SB health only) with no fip
+// (up{section="fip"}=1 — it reflects OF/SB health only) with no fip
 // traffic series (there are no FIPs); the once-per-episode
 // empty-inventory warn fires. The following scrapes SUPPRESS the
 // all-tables dump (re-detecting with zero FIPs is pointless — no dump

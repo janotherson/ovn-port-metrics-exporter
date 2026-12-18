@@ -524,7 +524,7 @@ func (e *Exporter) checkOverrideCommitTables(res *scrapeResult) {
 // state with its own warn). This is a HEALTHY local state, not a
 // degradation: the SB inventory is cluster-wide while the flow realization
 // is local, so the FIP router may be realized on other nodes — the section
-// stays up{kind="fip-router"}=1 with the traffic family absent, and the
+// stays up{section="fip"}=1 with the traffic family absent, and the
 // all-tables dump keeps re-running every scrape to notice flows appearing.
 // The warn distinguishes this from the degraded ambiguous/collision
 // outcomes; a later successful detection ends the episode (reset via
@@ -546,7 +546,7 @@ func (e *Exporter) warnFIPDetectReservedCollision(dnat, snat uint8) {
 	}
 	e.logMu.Unlock()
 	if !warned && e.logger != nil {
-		e.logger.Printf("[warn] fip table auto-detection resolved to a reserved table pair %d/%d (--of.table.phy-to-log/--of.table.log-to-phy or table 0/65 by default) — per-table series would collide with the ordinary scrape families; not emitting fip-router this scrape; check --of.table.phy-to-log/--of.table.log-to-phy or pin --of.table.fip-dnat/--of.table.fip-snat to the true non-colliding lr_in_unsnat/lr_out_undnat tables", dnat, snat)
+		e.logger.Printf("[warn] fip table auto-detection resolved to a reserved table pair %d/%d (--of.table.phy-to-log/--of.table.log-to-phy or table 0/65 by default) — per-table series would collide with the ordinary scrape families; not emitting fip this scrape; check --of.table.phy-to-log/--of.table.log-to-phy or pin --of.table.fip-dnat/--of.table.fip-snat to the true non-colliding lr_in_unsnat/lr_out_undnat tables", dnat, snat)
 	}
 }
 
@@ -570,7 +570,7 @@ func (e *Exporter) warnFIPDetectAmbiguous() {
 	}
 	e.logMu.Unlock()
 	if !warned && e.logger != nil {
-		e.logger.Printf("[warn] fip table auto-detection is ambiguous: flows matching the SB FIP inventory with a bare-nat ct action DO exist, but one table won both roles (ingress and egress resolved to the same table) — not emitting fip-router this scrape; check the router pipeline on the bridge or pin --of.table.fip-dnat/--of.table.fip-snat explicitly")
+		e.logger.Printf("[warn] fip table auto-detection is ambiguous: flows matching the SB FIP inventory with a bare-nat ct action DO exist, but one table won both roles (ingress and egress resolved to the same table) — not emitting fip this scrape; check the router pipeline on the bridge or pin --of.table.fip-dnat/--of.table.fip-snat explicitly")
 	}
 }
 

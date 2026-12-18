@@ -144,8 +144,8 @@ func main() {
 		writeTimeout = max(60*time.Second, 2*cfg.ScrapeBudget+30*time.Second)
 	}
 
-	logger.Printf("listening on %s%s (bridge=%s chassis=%q router-ports=%v vm-ports=%v)",
-		cfg.WebListen, cfg.MetricsPath, cfg.Bridge, cfg.Chassis,
+	logger.Printf("listening on %s%s (bridge=%s chassis=%q cms=%s router-ports=%v vm-ports=%v)",
+		cfg.WebListen, cfg.MetricsPath, cfg.Bridge, cfg.Chassis, cfg.CMS,
 		cfg.RouterPortsEnabled, cfg.VMPortsEnabled)
 	srv := &http.Server{
 		Addr:              cfg.WebListen,

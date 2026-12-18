@@ -903,16 +903,6 @@ func (s *State) VIFPortByName(name string) (*Port, *Datapath, bool) {
 	return p, dp, true
 }
 
-// PortAddresses returns the IP networks of a logical port via the OpenStack
-// neutron:cidrs convention.
-//
-// Deprecated: use (*State).PortAddresses or CMS.PortAddresses so the
-// configured --cms profile is respected. Retained temporarily for callers
-// migrating in v0.6.0.
-func PortAddresses(p *Port) []string {
-	return cmsOpenStack{}.PortAddresses(p)
-}
-
 func (s *State) computeRouterSwitches(routerDPKey uint64) map[uint64]bool {
 	var out map[uint64]bool
 	cms := s.CMS()
@@ -1018,15 +1008,6 @@ func (s *State) VirtualPortChassis(p *Port) string {
 		}
 	}
 	return ""
-}
-
-// DisplayName returns the human-readable datapath name (name2 preferred).
-//
-// Deprecated: use (*State).DisplayName or CMS.DatapathDisplayName so the
-// configured --cms profile is respected. Retained temporarily for callers
-// migrating in v0.6.0.
-func DisplayName(dp *Datapath) string {
-	return cmsOpenStack{}.DatapathDisplayName(dp)
 }
 
 // PortsDebug exposes port index contents for debugging tools.

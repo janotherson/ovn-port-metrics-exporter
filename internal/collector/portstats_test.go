@@ -34,26 +34,28 @@ func descValue(t *testing.T, m prometheus.Metric) float64 {
 }
 
 func TestEmitPortStats(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int"}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack", Bridge: "br-int"}, log.New(os.Stderr, "test ", 0))
+	st := &state.State{
+		ChassisID: "test-ch",
+		IfNameByOfPort: map[int64]string{
+			2:   "tap00000000-01",
+			5:   "patch-br-int-to-provnet-x",
+			100: "ovn-00000001-0",
+		},
+		PortByName: map[string]*state.Port{
+			"provnet-x": {UUID: "pn", LogicalPort: "provnet-x", Type: "localnet", DPKey: 9},
+		},
+		PortByUUID: map[string]*state.Port{
+			"pn": {UUID: "pn", LogicalPort: "provnet-x", Type: "localnet", DPKey: 9},
+		},
+		Datapaths: map[uint64]*state.Datapath{
+			9: {TunnelKey: 9, Type: "logical-switch", Name: "neutron-n1", Name2: "probe-net"},
+		},
+	}
+	st.SetCMS(e.cms)
 	res := &scrapeResult{
 		sbLoaded: true,
-		st: &state.State{
-			ChassisID: "test-ch",
-			IfNameByOfPort: map[int64]string{
-				2:   "tap00000000-01",
-				5:   "patch-br-int-to-provnet-x",
-				100: "ovn-00000001-0",
-			},
-			PortByName: map[string]*state.Port{
-				"provnet-x": {UUID: "pn", LogicalPort: "provnet-x", Type: "localnet", DPKey: 9},
-			},
-			PortByUUID: map[string]*state.Port{
-				"pn": {UUID: "pn", LogicalPort: "provnet-x", Type: "localnet", DPKey: 9},
-			},
-			Datapaths: map[uint64]*state.Datapath{
-				9: {TunnelKey: 9, Type: "logical-switch", Name: "neutron-n1", Name2: "probe-net"},
-			},
-		},
+		st:       st,
 		portStats: []ofclient.PortStat{
 			{PortNo: 2, RxPackets: 10, TxPackets: 20, RxBytes: 30, TxBytes: 40,
 				RxDropped: 1, TxDropped: 2, RxErrors: 3, TxErrors: 4},
