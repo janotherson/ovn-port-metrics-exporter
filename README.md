@@ -25,21 +25,41 @@ source is the OpenFlow flow set installed by `ovn-controller` on `br-int`
 | `in_port=<ofport>` | 0 (`phy-to-log`) | priority 100, no VLAN, no conjunction | traffic **sent from the VM** (outbound) |
 
 Enrichment (dp_key/port_key → router/port/network/direction and
-Neutron metadata) is resolved from OVN SB (`Datapath_Binding`,
+optional CMS metadata) is resolved from OVN SB (`Datapath_Binding`,
 `Port_Binding`) via a persistent OVSDB `monitor_cond_since` subscription
 (`--cache.sb-monitor=true` by default) backed by a 30s TTL cache
 (`--cache.sb-ttl`); the chassis label comes from the local OVS
 `Open_vSwitch` `external_ids:system-id`.
 
-### Ingress attribution without the SB `peer` column
+### Ingress attribution and CMS profiles (`--cms`)
 
 OVN 26.03 **removed** `Port_Binding:peer` from the Southbound schema
-(verified on a live 26.03 deployment). The join-LSP → LRP relation is
-resolved SB-only via the Neutron naming convention: the join LSP is named
-with the LRP UUID (`00000001-...` ↔ `lrp-00000001-...`), with a fallback
-join on `neutron:device_id` (router UUID) == LR `Datapath_Binding`
-`external_ids:name`. Optionally, `--ovn.nb-endpoint` enables canonical
-resolution from NB `Logical_Switch_Port.options:router-port` (northd.c).
+(verified on a live 26.03 deployment). Peer resolution and CMS metadata
+enrichment are selected explicitly via `--cms` (`ORE_CMS`, default `"none"`;
+allowed values: `"none"` | `"openstack"`; unknown values fail startup with no
+`"auto"` mode or cross-CMS fallback chains):
+
+- **`--cms=none` (default, strictly native OVN):** resolves join-LSP → LRP
+  relations from optional NB `Logical_Switch_Port.options:router-port` (when
+  `--ovn.nb-endpoint` is set) and native SB `Port_Binding.options:peer`, and
+  reads addresses from `Port_Binding.mac` and `options:virtual-ip`. All
+  OpenStack/Neutron heuristics and CMS-scoped Prometheus labels are disabled.
+- **`--cms=openstack` (Neutron / Nova / Octavia):** evaluates OpenStack rules
+  deterministically first — optional NB `options:router-port`, the Neutron
+  join-LSP naming convention (`00000001-...` ↔ `lrp-00000001-...`),
+  `options:peer`, and `neutron:device_id` == LR `Datapath_Binding.external_ids:name`
+  — and emits OpenStack inventory labels (`ext_gw`, `project_id`, `device_id`,
+  `fip`, `port_name`, `entry_kind`).
+
+| Capability | `--cms=none` (default, native OVN) | `--cms=openstack` (Neutron / Nova / Octavia) |
+|---|---|---|
+| Datapath display name | `Datapath_Binding.external_ids:name` | `external_ids:name2` if non-empty, else `external_ids:name` |
+| Join LSP → LRP (`ResolvePeerLRP`) | NB `options:router-port` (if configured) → `options:peer` | NB `options:router-port` (if configured) → `lrp-<lsp>` → `options:peer` → `neutron:device_id` == LR `name` |
+| LRP / `cr-` → Switch LSP (`ResolvePeerLSP`) | `options:peer` (dereferencing `chassisredirect` first) | Dereference `chassisredirect` → strip `lrp-` prefix first → `options:peer` |
+| Port & router `addresses` | `Port_Binding.mac` and `options:virtual-ip` (SB queries automatically include `Port_Binding.mac` when `--vm-ports.enabled=true` and `--cms=none`) | `neutron:cidrs` first, falling back to `Port_Binding.mac` / `options:virtual-ip` |
+| Router port `network` | Display name of switch datapath (own or peer LSP's datapath) | Display name of switch datapath, else `neutron:network_name` |
+| Duplicate VM info tie-break | Deterministic UUID order | Prefer port with non-empty `neutron:device_id`, else UUID order |
+| CMS labels (`ext_gw`, `project_id`, `device_id`, `fip`, `port_name`, `entry_kind`) | **Absent** (omitted from metric label sets) | **Present** (populated from `neutron:*` `external_ids`) |
 
 Peer LSP/LRP tunnel keys are **not** equal in general; attribution always
 follows the peer relation above. Priority-1000 default-drop flows carry
@@ -47,56 +67,63 @@ no `clone` action and are excluded naturally.
 
 A full walkthrough of the data path (OpenFlow dumps → OVSDB enrichment →
 metric assembly) with diagrams lives in
-[docs/architecture.md](docs/architecture.md).
+[docs/architecture.md](docs/architecture.md). Upgrading from `v0.5.x`? See
+[docs/migration-0.6.md](docs/migration-0.6.md).
 
 ## Metrics
 
-Data metrics — both port kinds share the `ovn_port_traffic_*` /
-`ovn_port_info` families, distinguished by the `kind` label
-(`router` / `vm`). `direction` is `ingress`/`egress` relative to the port
-object; kind-specific labels are absent on the other kind:
+Data metrics — both port kinds share the `ovn_port_traffic_*` families,
+distinguished by the `kind` label (`router` / `vm`), while port inventory is
+split into separate `ovn_router_port_info` and `ovn_vm_port_info` families.
+`direction` is `ingress`/`egress` relative to the port object; kind-specific
+labels are absent on the other kind, and CMS-scoped labels are omitted unless
+`--cms=openstack` is selected:
 
 - `ovn_port_traffic_packets_total{kind,chassis,router,port,network,direction}`
   — `kind="router"` (vm series carry only `kind,chassis,port,network,direction`)
 - `ovn_port_traffic_bytes_total{...}`
-- `ovn_port_info{kind,chassis,port,network,...}` (gauge):
-  - `kind="router"`: + `router`, `ext_gw`, `addresses` (comma-joined LRP IP
-    networks; resolved SB-only from `neutron:cidrs` on the patch
-    Port_Binding, which neutron mirrors from NB `Logical_Router_Port.networks`)
-  - `kind="vm"`: + `project_id`, `device_id`, `fip`, `addresses` (port IPs
-    from `neutron:cidrs`)
+- `ovn_router_port_info{chassis,router,port,network,addresses[,ext_gw]}` (gauge):
+  logical router port inventory. `addresses` are comma-joined LRP IP networks
+  (resolved from `neutron:cidrs` under `--cms=openstack`, or native
+  `Port_Binding.mac` / `options:virtual-ip` under `--cms=none`). `ext_gw` is
+  emitted only under `--cms=openstack`.
+- `ovn_vm_port_info{chassis,port,network,addresses[,project_id,device_id,fip]}` (gauge):
+  VM port inventory. `addresses` come from `Port_Binding.mac` /
+  `options:virtual-ip` under `--cms=none` (via `Loader.NeedPortMAC` when
+  `--vm-ports.enabled=true`), or `neutron:cidrs` under `--cms=openstack`.
+  `project_id`, `device_id`, and `fip` are emitted only under `--cms=openstack`.
 
 Fleet-level rollups — the same traffic, aggregated at the exporter so
 cluster dashboards read 2–8 series per chassis instead of scanning the
 per-port families (on a 100+ chassis fleet that is ~1k series instead of
 tens of thousands):
 
-- `ovn_traffic_packets_total{kind,chassis,router,direction}` /
-  `ovn_traffic_bytes_total{...}`:
-  - `kind="router"` — one series per (logical router, direction): all
-    router-port traffic of that router summed (gated by `--traffic.chassis-rollup`);
-  - `kind="vm"` (with `router=""`) — one series per (chassis, direction):
-    all local VIF traffic of the chassis; emitted whenever `--vm-ports.enabled`
-    is set and the chassis has VM ports (a gateway/router-only chassis legitimately has none).
+- `ovn_router_traffic_packets_total{chassis,router,direction}` /
+  `ovn_router_traffic_bytes_total{chassis,router,direction}`:
+  one series per `(chassis, router, direction)` summing all router-port traffic
+  of that router; gated by `--traffic.chassis-rollup` (default `false`).
+- `ovn_chassis_vm_traffic_packets_total{chassis,direction}` /
+  `ovn_chassis_vm_traffic_bytes_total{chassis,direction}`:
+  one series per `(chassis, direction)` summing all local VIF traffic of the
+  chassis; emitted whenever `--vm-ports.enabled` is set and the chassis has VM
+  ports (a gateway/router-only chassis legitimately has none).
 - `ovn_network_traffic_packets_total{kind,chassis,network,direction}` /
-  `ovn_network_traffic_bytes_total{...}`:
-  - one series per `(kind, chassis, network, direction)` for both `kind="router"`
-    and `kind="vm"`, aggregated in the same single flow pass and gated by
-    `--traffic.chassis-rollup` (default true).
+  `ovn_network_traffic_bytes_total{kind,chassis,network,direction}`:
+  one series per `(kind, chassis, network, direction)` for both `kind="router"`
+  and `kind="vm"`, aggregated in the same single flow pass and gated by
+  `--traffic.chassis-rollup` (default `false`).
 
-  The `kind="router"` object rollups (`ovn_traffic_*`) and both kinds of
-  `ovn_network_traffic_*` above are gated by `--traffic.chassis-rollup`
-  (default true). Every chassis reports a series for every network/router
-  it observes, so on a large fleet these families dominate ingestion;
-  disable them only after the fleet-level panels are switched to the
-  recording rules (`recording-rules/`) — the rules dashboard
-  (`dashboards/ovn-port-metrics-rules.json`) reads those records, while
-  the main dashboard (`dashboards/ovn-port-metrics.json`) and the
-  drill-down rows still read these raw families, and both traffic sections
-  must be
-  enabled (`--vm-ports.enabled` defaults to false) for the rules to see
-  complete data. With the gate off, only the `kind="vm"` chassis totals
-  above stay emitted — they are the only genuinely chassis-local rollup.
+  `ovn_router_traffic_*` and `ovn_network_traffic_*` are gated by
+  `--traffic.chassis-rollup` (default `false` in `v0.6.0`). Every chassis
+  reports a series for every network/router it observes, so on a large fleet
+  these families dominate ingestion; they are opt-in in favor of the
+  recording rules (`recording-rules/ovn-port-metrics.rules.yaml`), which feed
+  `dashboards/ovn-port-metrics-rules.json` (both traffic sections must be
+  enabled — `--vm-ports.enabled` defaults to false — for the rules to see
+  complete data). Enable `--traffic.chassis-rollup=true` only if consumers
+  explicitly query those raw rollup families. With the gate off,
+  `ovn_chassis_vm_traffic_*` stays emitted when `--vm-ports.enabled=true` — it
+  is the only genuinely chassis-local rollup.
 
   ⚠ Reset semantics differ from the per-port families: the rollup sums a
   changing set of per-port counters, and a reset of ONE member port
@@ -108,7 +135,7 @@ tens of thousands):
 Per-FIP entry points (traffic by floating address, regardless of binding;
 opt-in with `--traffic.fip`):
 
-- `ovn_fip_router_traffic_{packets,bytes}_total{chassis,project,router,fip,direction}`
+- `ovn_fip_traffic_{packets,bytes}_total{chassis,router,fip,direction[,project_id]}`
   (gate `--traffic.fip`) — the exact north-south counters at the router
   termination point: flows matching the addresses themselves (ingress,
   `ip4.dst == FIP`; egress, `ip4.src ==` the FIP's internal address), so
@@ -137,22 +164,22 @@ opt-in with `--traffic.fip`):
   commit table (n_packets=0 there), so dnat/snat-style commit tables miss
   the reply half. Counters reset when northd recomputes the flows
   (FIP rebind, OVN config change) — expect `rate()` reset spikes.
-- `ovn_fip_info{chassis,project,router,fip,logical_ip,port,port_name,entry_kind,device_id}`
+- `ovn_fip_info{chassis,router,fip,logical_ip,port[,project_id,port_name,entry_kind,device_id]}`
   (value 1, with `--traffic.fip`) — entry point inventory: the FIP, its
-  router, and the port currently bound to it. `entry_kind`: `lb` (octavia
-  load balancer VIP port; `device_id` = LB id), `vm` (tenant VIF —
-  keepalived VIPs appear as `vm`, allowed_address_pairs are not represented
-  in OVN), empty otherwise. Info is emitted by the chassis the port is
-  bound to (fleet-wide union covers each entry point once; aggregate with
-  `max`/`count`, never `sum`).
+  router, and the port currently bound to it. `entry_kind` (under
+  `--cms=openstack`): `lb` (octavia load balancer VIP port; `device_id` = LB id),
+  `vm` (tenant VIF — keepalived VIPs appear as `vm`, allowed_address_pairs are
+  not represented in OVN), empty otherwise. Info is emitted by the chassis the
+  port is bound to (fleet-wide union covers each entry point once; aggregate
+  with `max`/`count`, never `sum`).
 
-  Both families carry `project`/`port_name`/`entry_kind` from neutron
-  `external_ids` (SB `Port_Binding`); on a vanilla OVN landscape (no
-  neutron) they are EMPTY while the series and the core OVN labels stay
-  identical — no configuration switch, the same dashboards work
-  everywhere. Never SUM `direction` (double counting), and never SUM the
-  FIP families with the per-port families — the same packets are counted
-  in both.
+  CMS-scoped labels (`project_id` on `ovn_fip_traffic_*`; `project_id`,
+  `port_name`, `entry_kind`, and `device_id` on `ovn_fip_info`) are populated
+  from Neutron `external_ids` only when `--cms=openstack` is set; under the
+  default `--cms=none`, those labels are omitted from the label set while the
+  series and core OVN labels stay intact. Never SUM `direction` (double
+  counting), and never SUM the FIP families with the per-port families — the
+  same packets are counted in both.
 
   The FIP inventory is built from SB `Logical_Flow` (`match`, `actions`,
   `logical_datapath`), filtered **server-side** to only the two FIP NAT stages:
@@ -195,7 +222,7 @@ independent of the flow-table size; failures do not affect `up`):
   `OFTABLE_LOG_TO_PHY` = 65; OVN 26.03 shifts downstream router stages such as
   `dnat=18, undnat=49, snat=51`, while FIP accounting auto-detects live tables).
   Lets dashboards label live table statistics without consulting the OVN sources.
-- `ovn_interface_{receive,transmit}_{packets,bytes,dropped,errors}_total{chassis,interface,port,network}`
+- `ovn_bridge_port_{receive,transmit}_{packets,bytes,dropped,errors}_total{chassis,interface,port,network}`
   — per-port counters of the bridge (`OFPST_PORT`): VIF taps, tunnels,
   localnet patch ports. This is the only source of interface-level
   drops/errors. Interfaces are labeled with their OVS `Interface.name`;
@@ -222,9 +249,9 @@ bridge devices br-ex/br-int, physical NICs), gated by
   (below). `type` is the OVS `Interface.type` ("" = physical NIC), `remote`
   the tunnel `options:remote_ip` resolved to the SB chassis name via
   `Chassis.encaps` + `Encap.ip` (raw IP when unresolvable). Note that OpenFlow
-  port drop metrics (`ovn_interface_*_dropped_total`) also cover bound bridge
+  port drop metrics (`ovn_bridge_port_*_dropped_total`) also cover bound bridge
   ports, so dashboards aggregating cluster drops should filter `port!=""` on
-  `ovn_interface_*` to avoid double-counting internal bridge interfaces alongside
+  `ovn_bridge_port_*` to avoid double-counting internal bridge interfaces alongside
   `ovn_ovs_interface_*`.
 - `ovn_netdev_{receive,transmit}_{dropped,errors}_total{chassis,interface}`
   — sysfs counters of the shared geneve kernel device (`genev_sys_*`),
@@ -242,36 +269,36 @@ live deployment, see docs/flow-map.md):
   (VM egress of the sender == router-LRP ingress == peer-LRP egress == VM
   ingress of the receiver, within ~0.2% of the iperf payload; the residual
   is L2 framing overhead).
-- `ovn_port_info` is user-facing inventory, not chassis monitoring. Router
-  info is chassis-global (every exporter sees the whole SB cluster), so
-  every exporter emits the full router inventory labeled with its own
-  chassis — the fleet survives the loss of any single exporter without
-  losing inventory. Aggregate info with `max`/`count`, never `sum`: the
-  same port is reported by every chassis. VM info is emitted only by the
-  chassis the port is bound to (each port appears exactly once).
+- `ovn_router_port_info` and `ovn_vm_port_info` are user-facing inventory,
+  not chassis monitoring. Router info is chassis-global (every exporter sees
+  the whole SB cluster), so every exporter emits the full router inventory
+  labeled with its own chassis — the fleet survives the loss of any single
+  exporter without losing inventory. Aggregate router info with `max`/`count`,
+  never `sum`: the same port is reported by every chassis. VM info is emitted
+  only by the chassis the port is bound to (each port appears exactly once).
 
 Self metrics (`ovn_port_metrics_*`, gauges reflect the last scrape cycle):
 
-- `up{chassis,kind}` — 1 if the last scrape of the section succeeded, 0 if it degraded (dumps failed, SB/OVS DB unavailable); absent only when the section is disabled
-- `scrape_errors_total{chassis,source}` — cumulative scrape errors by source
-- `scrape_duration_seconds{chassis}` — duration of the last scrape cycle
-- `last_scrape_timestamp_seconds{chassis}` — unix time of the last cycle completion
-- `phase_duration_seconds{chassis,phase}` — per-phase duration (`ovn_db_load`,
+- `ovn_port_metrics_up{chassis,section}` — 1 if the last scrape of the section succeeded, 0 if it degraded (dumps failed, SB/OVS DB unavailable); absent only when the section is disabled (`section`: `router`, `vm`, `fip`)
+- `ovn_port_metrics_scrape_errors_total{chassis,source}` — cumulative scrape errors by source
+- `ovn_port_metrics_scrape_duration_seconds{chassis}` — duration of the last scrape cycle
+- `ovn_port_metrics_last_scrape_timestamp_seconds{chassis}` — unix time of the last cycle completion
+- `ovn_port_metrics_phase_duration_seconds{chassis,phase}` — per-phase duration (`ovn_db_load`,
   `ovs_db_load`, `all_tables_dump` (FIP auto-detection scrapes),
   `<table>_dump`, `aggregate`, `port_dump`, `table_dump`,
   `netdev`, plus the `--traffic.fip` table dumps when enabled)
-- `flows{chassis,table}` — flows fetched in the last OF dump
-- `sb_objects{chassis,type}` — OVN SB objects loaded in the last cycle (`datapath`, `port`, plus `logical_flow` (pre-filter rows from SB) and `fip` when `--traffic.fip` is enabled; warns once per episode if `logical_flow` drops to 0 while logical routers exist)
-- `series_emitted{chassis,kind}` — series count per section (cardinality control)
-- `cache_hits_total{chassis,cache="sb"}` / `cache_misses_total{chassis,cache="sb"}` — SB cache
+- `ovn_port_metrics_dumped_flows{chassis,table}` — flows fetched in the last OF dump
+- `ovn_port_metrics_sb_objects{chassis,type}` — OVN SB objects loaded in the last cycle (`datapath`, `port`, plus `logical_flow` (pre-filter rows from SB) and `fip` when `--traffic.fip` is enabled; warns once per episode if `logical_flow` drops to 0 while logical routers exist)
+- `ovn_port_metrics_series_emitted{chassis,section}` — series count per section (`router`, `vm`, `fip`, `bridge_port`, `internal`, `netdev`)
+- `ovn_port_metrics_sb_cache_hits_total{chassis}` / `ovn_port_metrics_sb_cache_misses_total{chassis}` — SB cache
   effectiveness (`--cache.sb-ttl`, default 30s; 0 = load SB on every scrape).
   On refresh errors the previous snapshot is served, so a flaky SB does not
   blank the metrics.
-- `sb_age_seconds{chassis}` — age in seconds of the served SB snapshot (grows
+- `ovn_port_metrics_sb_age_seconds{chassis}` — age in seconds of the served SB snapshot (grows
   monotonically when SB refreshes fail and stale enrichment is served)
-- `sb_replica_up{chassis}` — `1` when the persistent SB monitor replica is
+- `ovn_port_metrics_sb_replica_up{chassis}` — `1` when the persistent SB monitor replica is
   healthy and seeded, `0` when disabled or fallen back to full SELECTs
-- `sb_endpoint_info{chassis,endpoint}` — `1` for the SB endpoint currently in
+- `ovn_port_metrics_sb_endpoint_info{chassis,endpoint}` — `1` for the SB endpoint currently in
   use (the sticky last-good endpoint; cluster distribution = `count by (endpoint)`)
 - The SB snapshot is backed by a persistent `monitor_cond_since` (`update3`)
   replica (`--cache.sb-monitor`, default on, with automatic fallback to
@@ -285,14 +312,16 @@ Self metrics (`ovn_port_metrics_*`, gauges reflect the last scrape cycle):
   initial SELECT), serves the cached snapshot during temporary reconnects, and
   fails over across HA endpoints inside the monitor; set
   `--cache.sb-select-fallback=true` to restore full-SELECT fallback during
-  monitor outages. When `--traffic.fip=false`, `Port_Binding` omits the `mac`
-  column; when `--vm-ports.enabled=false`, `--traffic.fip=false`, and
-  `--of.port-stats.enabled=false`, `Port_Binding` also filters out VM VIF rows
-  server-side (`type != ""`).
+  monitor outages. `Port_Binding` includes the `mac` column whenever
+  `--traffic.fip=true` or (`--vm-ports.enabled=true` and `--cms=none`, via
+  `Loader.NeedPortMAC`) and omits it otherwise; when `--vm-ports.enabled=false`,
+  `--traffic.fip=false`, and `--of.port-stats.enabled=false`, `Port_Binding`
+  also filters out VM VIF rows server-side (`type != ""`).
 
 Counters reset on ovn-controller restart/recompute — use `rate()` in
 dashboards. Full router traffic = `sum by (router)` across `chassis`
-(or read the ready-made `ovn_traffic_*` rollups, see above). Shipped Grafana
+(or read `ovn_router_traffic_*` when `--traffic.chassis-rollup=true`, or the
+recommended `ovn:router_traffic_bytes:rate5m` recording rule). Shipped Grafana
 dashboards (`dashboards/*.json`) and recording rules
 (`recording-rules/ovn-port-metrics.rules.yaml`) expect Prometheus/VictoriaMetrics
 external relabel labels `environment` and `bundle` on scraped series.
@@ -300,6 +329,7 @@ external relabel labels `environment` and `bundle` on scraped series.
 ## Running
 
 ```
+# --cms: "none" (default, native OVN) or "openstack" (Neutron / Nova / Octavia).
 # --ovn.sb-endpoint: empty by default: auto-discovered from OVS
 # external_ids:ovn-remote; set explicitly (unix:<path> / tcp:<host>:<port>)
 # to override.
@@ -311,6 +341,7 @@ external relabel labels `environment` and `bundle` on scraped series.
 # endpoints joins the NB Logical_Switch_Port router-port map via periodic
 # select queries (disabling --cache.sb-monitor / --cache.sb-select-fallback).
 ovn-port-metrics-exporter \
+  --cms=none \
   --web.listen-address=:10555 \
   --ovs.rundir=/run/openvswitch \
   --ovn.sb-endpoint= \
@@ -320,7 +351,7 @@ ovn-port-metrics-exporter \
   --router-ports.enabled=true \
   --vm-ports.enabled=false \
   --traffic.fip=false \
-  --traffic.chassis-rollup=true \
+  --traffic.chassis-rollup=false \
   --ovs.internal-ports.enabled=true \
   --of.port-stats.enabled=true \
   --of.aggregate.enabled=true \
@@ -331,9 +362,13 @@ ovn-port-metrics-exporter \
 
 Section toggles: `--router-ports.enabled`, `--vm-ports.enabled`, and
 `--traffic.fip` gate the traffic sections (a disabled section emits no series;
-only when all three are disabled is the OVN SB load skipped entirely). `--traffic.chassis-rollup=false`
-drops the per-chassis network/router rollup families (a large-fleet
-ingestion saving when recording rules provide the same aggregations).
+only when all three are disabled is the OVN SB load skipped entirely).
+`--cms` (`ORE_CMS`, default `"none"`) selects the CMS metadata adapter
+(`"none"` | `"openstack"`; unknown values fail startup).
+`--traffic.chassis-rollup` (default `false`) enables the opt-in
+`ovn_router_traffic_*` and `ovn_network_traffic_*` rollup families (leaving it
+`false` saves fleet cardinality when `recording-rules/` provide the same
+aggregations).
 The three supplementary blocks
 (`of.port-stats`, `of.aggregate`, `of.table-stats`) are cheap fixed-size
 queries — leave them on unless their series are truly not needed.
@@ -380,11 +415,13 @@ from SIGKILLing the exporter during its 10s graceful shutdown.
 
 ## Security
 
-The metrics endpoint is unauthenticated and exposes cloud inventory:
-fixed IPs, FIPs, `project_id` and `device_id` (instance UUIDs) for every
-port visible in OVN SB, plus per-port traffic (a traffic side-channel).
-It must only be reachable from the management network — firewall the port
-or restrict it at the load balancer/service discovery level. There are no
+The metrics endpoint is unauthenticated and exposes OVN topology and
+address inventory (fixed IPs, FIPs, `logical_ip`, `addresses`, plus per-port
+traffic counters). When `--cms=openstack` is enabled, it additionally exposes
+OpenStack inventory labels (`project_id`, `device_id`, `port_name`, `fip`,
+`entry_kind`, `ext_gw`); under the default `--cms=none`, those CMS labels are
+omitted. It must only be reachable from the management network — firewall the
+port or restrict it at the load balancer/service discovery level. There are no
 plans for in-exporter authN/authZ; scrape via Prometheus is expected to
 stay inside a trusted mgmt zone.
 Requires access to:
@@ -397,10 +434,11 @@ Requires access to:
 `cmd/loaddebug` loads SB state directly (via one-shot `select` by default, or
 `monitor_cond_since` with `--monitor`) from one or more comma-separated
 endpoints and prints resolved datapaths, ports, pre-filter `Logical_Flow` rows (`lf_rows`), FIPs, and skipped-row counts
-for troubleshooting (`unix:/run/ovn/ovnsb_db.sock` by default; also warns on stderr if `--fip` sees `lf_rows=0` while logical routers exist):
+for troubleshooting (`unix:/run/ovn/ovnsb_db.sock` by default; `--cms` defaults
+to `"none"`; also warns on stderr if `--fip` sees `lf_rows=0` while logical routers exist):
 
 ```
-go run ./cmd/loaddebug [--monitor] [--fip=false] [--omit-vifs] [--ovn.nb-endpoint=...] [sb-endpoint[,sb-endpoint...]]
+go run ./cmd/loaddebug [--cms=none|openstack] [--monitor] [--fip=false] [--omit-vifs] [--ovn.nb-endpoint=...] [sb-endpoint[,sb-endpoint...]]
 ```
 
 ## Implementation notes

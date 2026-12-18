@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.6.0 (unreleased)
+
+Breaking release separating CMS metadata enrichment from the OVN core behind explicit pluggable adapters (`--cms`) and unifying the Prometheus metric and label schema. See [`docs/migration-0.6.md`](docs/migration-0.6.md) for the complete `0.5.x` -> `0.6.0` upgrade guide, rename tables, and PromQL migration examples.
+
+### Added
+
+- **Pluggable CMS metadata adapter interface (`internal/state/cms.go`)**: introduced the `CMS` interface, `NewCMS(name)` factory (`"none"` | `"openstack"`), `State.CMS()`/`SetCMS()`, and `Loader.CMS`, isolating Neutron/Nova/Octavia enrichment from the native OVN core.
+- **`--cms` (`ORE_CMS`) flag**: added to `ovn-port-metrics-exporter` and `cmd/loaddebug`, defaulting to `"none"`. Allowed values are `"none"` (strictly native OVN) and `"openstack"` (Neutron/Nova/Octavia); unknown values fail startup with no `"auto"` mode or cross-CMS fallback chains.
+- **Native OVN VM addresses (`Loader.NeedPortMAC`)**: when `--vm-ports.enabled=true` and `--cms=none`, SB queries automatically include `Port_Binding.mac` (even with `--traffic.fip=false`) so `ovn_vm_port_info{addresses=...}` is populated without Neutron.
+- **Migration guide**: added [`docs/migration-0.6.md`](docs/migration-0.6.md) covering flag defaults, metric/label renames, CMS label scoping, and before/after PromQL and alerting rules.
+
+### Changed
+
+- **BREAKING (`--cms` default):** `--cms` defaults to `"none"`, which disables OpenStack heuristics (`neutron:*`, `lrp-<uuid>`, `external_ids:name2`, `octavia*`, `compute:*`) and omits CMS-scoped labels from metric label sets. OpenStack deployments must set `--cms=openstack` (or `ORE_CMS=openstack`).
+- **BREAKING (`--traffic.chassis-rollup` default):** flipped `--traffic.chassis-rollup` (`ORE_TRAFFIC_CHASSIS_ROLLUP`) default from `true` to `false` (opt-in in favor of `recording-rules/ovn-port-metrics.rules.yaml`); gates `ovn_router_traffic_*` and `ovn_network_traffic_*`.
+- **BREAKING (inventory split):** split `ovn_port_info` into `ovn_router_port_info{chassis,router,port,network,addresses[,ext_gw]}` and `ovn_vm_port_info{chassis,port,network,addresses[,project_id,device_id,fip]}`; CMS-scoped labels are emitted only under `--cms=openstack`.
+- **BREAKING (rollup split):** split `ovn_traffic_{packets,bytes}_total` into `ovn_router_traffic_{packets,bytes}_total{chassis,router,direction}` (gated by `--traffic.chassis-rollup`) and `ovn_chassis_vm_traffic_{packets,bytes}_total{chassis,direction}` (emitted whenever `--vm-ports.enabled=true`, dropping constant `router=""`).
+- **BREAKING (FIP schema):** renamed `ovn_fip_router_traffic_{packets,bytes}_total` -> `ovn_fip_traffic_{packets,bytes}_total{chassis,router,fip,direction[,project_id]}` and renamed `project` -> `project_id` on `ovn_fip_traffic_*` and `ovn_fip_info`; CMS-scoped labels (`project_id`, `port_name`, `entry_kind`, `device_id`) are omitted under `--cms=none`.
+- **BREAKING (bridge port counters):** renamed `ovn_interface_{receive,transmit}_{packets,bytes,dropped,errors}_total` -> `ovn_bridge_port_{receive,transmit}_{packets,bytes,dropped,errors}_total` to disambiguate OpenFlow `OFPST_PORT` stats from OVSDB `ovn_ovs_interface_*`. Updated `ovn:chassis_drops:rate5m` in `recording-rules/ovn-port-metrics.rules.yaml`.
+- **BREAKING (self-metrics):**
+  - `ovn_port_metrics_flows` -> `ovn_port_metrics_dumped_flows`
+  - `ovn_port_metrics_cache_{hits,misses}_total{cache="sb"}` -> `ovn_port_metrics_sb_cache_{hits,misses}_total{chassis}`
+  - `ovn_port_metrics_up` and `ovn_port_metrics_series_emitted`: renamed label `kind` -> `section` and values `"fip-router"` -> `"fip"`, `"interface"` -> `"bridge_port"`.
+- **Dashboards & rules:** migrated `dashboards/ovn-port-metrics.json`, `dashboards/ovn-port-metrics-rules.json`, `dashboards/ovn-port-metrics-fip.json`, and `recording-rules/ovn-port-metrics.rules.yaml` to the `v0.6.0` metric and label schema.
+
 ## v0.5.2 (2026-12-18)
 
 Initial public release of `ovn-port-metrics-exporter` (`v0.5.2`), tested against OVN 24.03 / 26.03 and OVS 3.x (including OpenFlow 1.3 hello negotiation against switches advertising OF 1.4/1.5 `0x05`/`0x06` and `OFPHET_VERSIONBITMAP` bit 4).
