@@ -5,10 +5,11 @@ package ovsdbclient
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"sort"
 	"strings"
@@ -16,6 +17,12 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+// ClientOptions configures optional TLS and logging behavior for a Client.
+type ClientOptions struct {
+	TLSConfig *tls.Config
+	Logger    *slog.Logger
+}
 
 // Client is a persistent JSON-RPC connection to one OVSDB endpoint.
 //
@@ -29,6 +36,8 @@ import (
 // Monitor; plain calls and the monitor share the connection.
 type Client struct {
 	endpoint string
+	tlsCfg   *tls.Config
+	logger   *slog.Logger
 	ctx      context.Context
 	cancel   context.CancelFunc
 
@@ -97,17 +106,41 @@ type rpcFrame struct {
 // table name -> row UUID -> new row (nil = row deleted).
 type MonitorChanges map[string]map[string]Row
 
-// NewClient returns a client for "unix:<path>" or "tcp:<host>:<port>".
-// The connection is established lazily on first use and re-established
-// after failures.
+// NewClient returns a client for "unix:<path>", "tcp:<host>:<port>", or
+// "ssl:<host>:<port>". The connection is established lazily on first use and
+// re-established after failures.
 func NewClient(endpoint string) *Client {
+	return NewClientWithOptions(endpoint, ClientOptions{})
+}
+
+// NewClientWithTLS returns a client configured with tlsCfg for ssl: endpoints.
+func NewClientWithTLS(endpoint string, tlsCfg *tls.Config) *Client {
+	return NewClientWithOptions(endpoint, ClientOptions{TLSConfig: tlsCfg})
+}
+
+// NewClientWithOptions returns a client configured with opts. A non-nil
+// opts.TLSConfig is cloned so subsequent caller mutations cannot race dials.
+func NewClientWithOptions(endpoint string, opts ClientOptions) *Client {
+	var tlsCfg *tls.Config
+	if opts.TLSConfig != nil {
+		tlsCfg = opts.TLSConfig.Clone()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
 		endpoint: endpoint,
+		tlsCfg:   tlsCfg,
+		logger:   opts.Logger,
 		ctx:      ctx,
 		cancel:   cancel,
 		pending:  map[string]chan pendingReply{},
 	}
+}
+
+func (c *Client) log() *slog.Logger {
+	if c.logger != nil {
+		return c.logger
+	}
+	return slog.Default()
 }
 
 // Close drops the connection, fails pending calls and ends the monitor loop;
@@ -160,7 +193,7 @@ func (c *Client) ensureConn(ctx context.Context) (net.Conn, error) {
 	}
 	c.mu.Unlock()
 
-	conn, err := dialContext(ctx, c.endpoint)
+	conn, err := dialContextWithTLS(ctx, c.endpoint, c.tlsCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -352,11 +385,7 @@ func (c *Client) readLoop(conn net.Conn) {
 				idx = 2
 			}
 			if err := json.Unmarshal(f.Params, &params); err != nil || len(params) <= idx {
-				// log package global, not the injected logger: Client has
-				// no logger field and these two warn paths run on the
-				// readLoop goroutine where none is threaded through
-				// (deliberate, to keep the transport layer logger-free).
-				log.Printf("[warn] ovn ovsdb %s: malformed update notification, resyncing", c.endpoint)
+				c.log().Warn("ovsdb malformed update notification, resyncing", "endpoint", c.endpoint)
 				c.failConn(conn, fmt.Errorf("malformed update notification"))
 				return
 			}
@@ -367,14 +396,14 @@ func (c *Client) readLoop(conn net.Conn) {
 				// freezes on stale data (no overflow, no teardown, no
 				// resync). Treat it as a protocol violation like the
 				// overflow case: the resubscribe re-sends the full dump.
-				log.Printf("[warn] ovn ovsdb %s: undecodable update batch, resyncing: %v", c.endpoint, err)
+				c.log().Warn("ovsdb undecodable update batch, resyncing", "endpoint", c.endpoint, "err", err)
 				c.failConn(conn, fmt.Errorf("undecodable update batch: %w", err))
 				return
 			}
 			var txnID string
 			if f.Method == "update3" {
 				if err := json.Unmarshal(params[1], &txnID); err != nil {
-					log.Printf("[warn] ovn ovsdb %s: undecodable update3 txn id, resyncing: %v", c.endpoint, err)
+					c.log().Warn("ovsdb undecodable update3 txn id, resyncing", "endpoint", c.endpoint, "err", err)
 					c.failConn(conn, fmt.Errorf("undecodable update3 txn id: %w", err))
 					return
 				}
