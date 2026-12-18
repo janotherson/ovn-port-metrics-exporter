@@ -1756,3 +1756,102 @@ func BenchmarkSBReplicaSnapshot(b *testing.B) {
 		}
 	}
 }
+
+func TestSBReplicaSnapshotIncrementalGenVsEpochReset(t *testing.T) {
+	r := newSBReplica("tcp:127.0.0.1:6642", true)
+	r.setAlive()
+	defer r.Close()
+
+	r.applyCond(ovsdbclient.MonitorChanges{
+		"Datapath_Binding": {
+			"dp1": {"initial": map[string]any{
+				"tunnel_key": float64(1), "external_ids": extMap("logical-switch", "ls-1", "name", "s1"),
+			}},
+		},
+		"Port_Binding": {
+			"pb1": {"initial": map[string]any{
+				"tunnel_key": float64(1), "logical_port": "vm1", "type": "",
+				"datapath": []any{"uuid", "dp1"}, "external_ids": extMap(), "options": extMap(),
+			}},
+		},
+	}, true, "11111111-1111-1111-1111-111111111111")
+
+	prevHook := buildHook
+	t.Cleanup(func() { buildHook = prevHook })
+
+	// Incremental update during unlocked build returns valid snapshot without caching stale r.built.
+	buildHook = func(rep *sbReplica) {
+		rep.applyCond(ovsdbclient.MonitorChanges{
+			"Port_Binding": {
+				"pb2": {"insert": map[string]any{
+					"tunnel_key": float64(2), "logical_port": "vm2", "type": "",
+					"datapath": []any{"uuid", "dp1"}, "external_ids": extMap(), "options": extMap(),
+				}},
+			},
+		}, false, "22222222-2222-2222-2222-222222222222")
+	}
+	st, ok := r.Snapshot()
+	if !ok || st == nil {
+		t.Fatal("expected valid snapshot when incremental update raced unlocked build")
+	}
+	if len(st.PortByUUID) != 1 {
+		t.Fatalf("expected consistent pre-delta snapshot with 1 port, got %d", len(st.PortByUUID))
+	}
+	r.mu.Lock()
+	built := r.built
+	r.mu.Unlock()
+	if built != nil {
+		t.Fatal("stale snapshot must not be cached into r.built when gen bumped mid-build")
+	}
+
+	// Next snapshot observes the incremental update and caches it.
+	buildHook = nil
+	st2, ok := r.Snapshot()
+	if !ok || len(st2.PortByUUID) != 2 {
+		t.Fatalf("expected updated snapshot with 2 ports, got ok=%v n=%d", ok, len(st2.PortByUUID))
+	}
+
+	// Non-candidate Logical_Flow zero <-> non-zero transition updates RawLFRows
+	// without mutating prior snapshots, while non-zero -> non-zero churn keeps
+	// the cached snapshot pointer intact (verified in TestReplicaFiltersNonFIPLogicalFlows).
+	r.applyCond(ovsdbclient.MonitorChanges{
+		lfTable: {
+			"lf-noncand-1": {"insert": map[string]any{
+				"logical_datapath": []any{"uuid", "dp1"},
+				"match":            "1",
+				"actions":          "next;",
+			}},
+		},
+	}, false, "33333333-3333-3333-3333-333333333333")
+	st3, ok := r.Snapshot()
+	if !ok || st3.RawLFRows != 1 {
+		t.Fatalf("expected RawLFRows=1 after non-candidate LF insert, got ok=%v raw=%d", ok, st3.RawLFRows)
+	}
+	if st2.RawLFRows != 0 {
+		t.Fatalf("prior published snapshot RawLFRows mutated: got %d, want 0", st2.RawLFRows)
+	}
+	r.applyCond(ovsdbclient.MonitorChanges{
+		lfTable: {
+			"lf-noncand-2": {"insert": map[string]any{
+				"logical_datapath": []any{"uuid", "dp1"},
+				"match":            "1",
+				"actions":          "next;",
+			}},
+		},
+	}, false, "44444444-4444-4444-4444-444444444444")
+	st4, ok := r.Snapshot()
+	if !ok || st4 != st3 {
+		t.Fatalf("expected non-zero -> non-zero non-candidate LF churn to reuse cached snapshot (%p vs %p)", st4, st3)
+	}
+
+	// Force rebuild by clearing r.built, then trigger an epoch reset inside buildHook -> must return (nil, false).
+	r.mu.Lock()
+	r.built = nil
+	r.mu.Unlock()
+	buildHook = func(rep *sbReplica) {
+		rep.setAlive()
+	}
+	if stReset, ok := r.Snapshot(); ok || stReset != nil {
+		t.Fatalf("expected (nil, false) when epoch reset mid-build, got ok=%v st=%v", ok, stReset)
+	}
+}

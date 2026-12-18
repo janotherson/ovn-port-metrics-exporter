@@ -40,16 +40,11 @@ func (s *State) applyOVSResult(ores map[string][]ovsdbclient.Row, bridge string)
 		chassisID = ext["system-id"]
 		ovnRemote = ext["ovn-remote"]
 	}
-	for _, r := range ores["ssl"] {
-		if v := ovsdbclient.AsString(r["ca_cert"]); v != "" {
-			sslCA = v
-		}
-		if v := ovsdbclient.AsString(r["certificate"]); v != "" {
-			sslCert = v
-		}
-		if v := ovsdbclient.AsString(r["private_key"]); v != "" {
-			sslKey = v
-		}
+	if len(ores["ssl"]) > 0 {
+		r := ores["ssl"][0]
+		sslCA = ovsdbclient.AsString(r["ca_cert"])
+		sslCert = ovsdbclient.AsString(r["certificate"])
+		sslKey = ovsdbclient.AsString(r["private_key"])
 	}
 
 	// iface uuid -> bridge name (via Port.interfaces and Bridge.ports).

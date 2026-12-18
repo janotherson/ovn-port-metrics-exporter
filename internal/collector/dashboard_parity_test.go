@@ -511,8 +511,8 @@ func validateRecordingRulesYAML(t *testing.T, path string) []parsedRule {
 		}
 		if currentRule != nil && indent > ruleIndent {
 			if strings.HasPrefix(trimmed, "expr:") {
-				val := strings.TrimSpace(strings.TrimPrefix(trimmed, "expr:"))
-				if val == "|" || val == ">" {
+				val := stripInlineYAMLComment(strings.TrimSpace(strings.TrimPrefix(trimmed, "expr:")))
+				if isYAMLBlockScalar(val) {
 					// Collect indented continuation lines below.
 					for j := idx + 1; j < len(lines); j++ {
 						next := lines[j]
@@ -544,6 +544,43 @@ func validateRecordingRulesYAML(t *testing.T, path string) []parsedRule {
 		t.Fatalf("%s must define at least one recording rule", path)
 	}
 	return rules
+}
+
+func stripInlineYAMLComment(s string) string {
+	inSingle, inDouble, escaped := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble && c == '\\' {
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if c == '#' && !inSingle && !inDouble {
+			if i == 0 || s[i-1] == ' ' || s[i-1] == '\t' {
+				return strings.TrimSpace(s[:i])
+			}
+		}
+	}
+	return s
+}
+
+func isYAMLBlockScalar(val string) bool {
+	switch val {
+	case "|", "|-", "|+", ">", ">-", ">+":
+		return true
+	}
+	return false
 }
 
 func TestDashboardAndRulesMetricParity(t *testing.T) {

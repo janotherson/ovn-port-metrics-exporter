@@ -70,15 +70,20 @@ func TestLoaderConfigureDiscoveredTLSAndExplicitOverride(t *testing.T) {
 		t.Fatal("expected non-nil TLS config after discovery")
 	}
 
-	// Same tuple reuses cached config even if file is deleted.
-	if err := os.Remove(ca1); err != nil {
-		t.Fatalf("remove ca1: %v", err)
-	}
+	// Same unchanged files reuse the cached *tls.Config pointer.
 	if err := l.ConfigureDiscoveredTLS(ca1, ca1, key1); err != nil {
 		t.Fatalf("cached ConfigureDiscoveredTLS(ca1): %v", err)
 	}
 	if l.effectiveTLSConfig() != cfg1 {
-		t.Fatal("expected cached *tls.Config pointer for unchanged tuple")
+		t.Fatal("expected cached *tls.Config pointer for unchanged files")
+	}
+
+	// Removing a previously cached file fails cleanly (no longer silently ignored).
+	if err := os.Remove(ca1); err != nil {
+		t.Fatalf("remove ca1: %v", err)
+	}
+	if err := l.ConfigureDiscoveredTLS(ca1, ca1, key1); err == nil {
+		t.Fatal("expected error when removed TLS file is re-checked")
 	}
 
 	// Seed a dummy persistent SB client and verify changing the tuple closes it.
@@ -101,10 +106,58 @@ func TestLoaderConfigureDiscoveredTLSAndExplicitOverride(t *testing.T) {
 		t.Fatalf("expected stale SB clients closed/cleared, got %d", nReplicas)
 	}
 
+	// Same path rotated in place (new content/size/mtime) reloads TLS and clears stale clients.
+	l.mu.Lock()
+	rotatedCli := ovsdbclient.NewClient("tcp:127.0.0.1:6643")
+	l.replicas = map[string]*ovsdbclient.Client{"tcp:127.0.0.1:6643": rotatedCli}
+	l.mu.Unlock()
+
+	rotatedDir := t.TempDir()
+	rotCA, rotKey := writeSelfSignedCertPair(t, rotatedDir, "ca2-rotated")
+	rotCABytes, err := os.ReadFile(rotCA)
+	if err != nil {
+		t.Fatalf("read rotated ca: %v", err)
+	}
+	rotKeyBytes, err := os.ReadFile(rotKey)
+	if err != nil {
+		t.Fatalf("read rotated key: %v", err)
+	}
+	if err := os.WriteFile(ca2, rotCABytes, 0o600); err != nil {
+		t.Fatalf("overwrite ca2: %v", err)
+	}
+	if err := os.WriteFile(key2, rotKeyBytes, 0o600); err != nil {
+		t.Fatalf("overwrite key2: %v", err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(ca2, future, future)
+	_ = os.Chtimes(key2, future, future)
+
+	if err := l.ConfigureDiscoveredTLS(ca2, ca2, key2); err != nil {
+		t.Fatalf("ConfigureDiscoveredTLS after in-place rotation: %v", err)
+	}
+	cfg3 := l.effectiveTLSConfig()
+	if cfg3 == nil || cfg3 == cfg2 {
+		t.Fatal("expected reloaded *tls.Config after in-place cert rotation")
+	}
+	l.mu.Lock()
+	nReplicas = len(l.replicas)
+	l.mu.Unlock()
+	if nReplicas != 0 {
+		t.Fatalf("expected stale SB clients closed after rotation, got %d", nReplicas)
+	}
+
+	// Clearing discovered SSL paths resets TLSConfig to nil.
+	if err := l.ConfigureDiscoveredTLS("", "", ""); err != nil {
+		t.Fatalf("ConfigureDiscoveredTLS empty clear: %v", err)
+	}
+	if got := l.effectiveTLSConfig(); got != nil {
+		t.Fatalf("expected nil TLSConfig after clearing discovered SSL paths, got %+v", got)
+	}
+
 	// Explicit SetTLSConfig locks out discovered TLS updates.
 	explicit := &tls.Config{MinVersion: tls.VersionTLS13}
 	l.SetTLSConfig(explicit)
-	if err := l.ConfigureDiscoveredTLS(ca1, ca1, key1); err != nil {
+	if err := l.ConfigureDiscoveredTLS(ca2, ca2, key2); err != nil {
 		t.Fatalf("ConfigureDiscoveredTLS after explicit SetTLSConfig: %v", err)
 	}
 	if got := l.effectiveTLSConfig(); got == nil || got.MinVersion != tls.VersionTLS13 {

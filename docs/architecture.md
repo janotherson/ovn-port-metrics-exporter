@@ -224,7 +224,7 @@ stays SB-only:
   addresses are skipped). Because every logical router carries default `lr_in_dnat` /
   `lr_out_snat` rows even with zero FIPs configured, the pre-filter row count
   (`RawLFRows`) is exposed as `ovn_port_metrics_sb_objects{type="logical_flow"}`
-  alongside `type="fip"` and logs a once-per-episode `[warn]` if 0 rows arrive
+  alongside `type="fip"` and logs a once-per-episode `slog` `WARN` if 0 rows arrive
   while logical routers exist (smoke-check against AND-semantics or missing
   `external_ids:stage-name`). The two halves are joined on `(logical_datapath, internal, fip)`:
   only pairs present on BOTH sides form a FIP (a dnat-only rule does not pass

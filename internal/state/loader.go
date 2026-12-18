@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -22,10 +23,41 @@ import (
 // can stub it and pin the shuffled order deterministically.
 var randUint64 = rand.Uint64
 
+type tlsFileStamp struct {
+	path    string
+	modNano int64
+	size    int64
+}
+
 type tlsPathTuple struct {
-	ca   string
-	cert string
-	key  string
+	ca   tlsFileStamp
+	cert tlsFileStamp
+	key  tlsFileStamp
+}
+
+func statTLSFile(path string) (tlsFileStamp, bool) {
+	if path == "" {
+		return tlsFileStamp{}, true
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return tlsFileStamp{}, false
+	}
+	return tlsFileStamp{
+		path:    path,
+		modNano: info.ModTime().UnixNano(),
+		size:    info.Size(),
+	}, true
+}
+
+func statTLSTuple(ca, cert, key string) (tlsPathTuple, bool) {
+	caS, ok1 := statTLSFile(ca)
+	certS, ok2 := statTLSFile(cert)
+	keyS, ok3 := statTLSFile(key)
+	if !ok1 || !ok2 || !ok3 {
+		return tlsPathTuple{}, false
+	}
+	return tlsPathTuple{ca: caS, cert: certS, key: keyS}, true
 }
 
 // Loader produces State snapshots with TTL caching of the OVN SB/NB part.
@@ -133,17 +165,18 @@ func (l *Loader) SetTLSConfig(cfg *tls.Config) {
 
 // ConfigureDiscoveredTLS configures TLS from SSL paths discovered in the local
 // OVS database. It is ignored when an explicit configuration was set via
-// SetTLSConfig. Loaded *tls.Config instances are cached by (ca, cert, key) so
-// disk is not re-read on every scrape; when the tuple changes, stale SB
-// clients and the replica are closed so subsequent dials use the new config.
+// SetTLSConfig. Loaded *tls.Config instances are cached by each non-empty
+// file's (path, mtime, size) stamp so disk is not re-read on every scrape,
+// while in-place certificate rotation reloads the config and closes stale SB
+// clients and the replica so subsequent dials use the new material.
 func (l *Loader) ConfigureDiscoveredTLS(ca, cert, key string) error {
-	tuple := tlsPathTuple{ca: ca, cert: cert, key: key}
 	l.mu.Lock()
 	if l.explicitTLS {
 		l.mu.Unlock()
 		return nil
 	}
-	if l.hasDiscoveredTLS && l.discoveredTLS == tuple {
+	tuple, stamped := statTLSTuple(ca, cert, key)
+	if stamped && l.hasDiscoveredTLS && l.discoveredTLS == tuple {
 		l.mu.Unlock()
 		return nil
 	}
@@ -153,15 +186,24 @@ func (l *Loader) ConfigureDiscoveredTLS(ca, cert, key string) error {
 	if err != nil {
 		return err
 	}
+	// If stat failed earlier (e.g. transient), try stamping after a successful load.
+	if !stamped {
+		tuple, stamped = statTLSTuple(ca, cert, key)
+	}
 
 	l.mu.Lock()
-	if l.explicitTLS || (l.hasDiscoveredTLS && l.discoveredTLS == tuple) {
+	if l.explicitTLS || (stamped && l.hasDiscoveredTLS && l.discoveredTLS == tuple) {
 		l.mu.Unlock()
 		return nil
 	}
 	changed := l.TLSConfig != nil || cfg != nil
-	l.discoveredTLS = tuple
-	l.hasDiscoveredTLS = true
+	if stamped {
+		l.discoveredTLS = tuple
+		l.hasDiscoveredTLS = true
+	} else {
+		l.hasDiscoveredTLS = false
+		l.discoveredTLS = tlsPathTuple{}
+	}
 	l.TLSConfig = cfg
 	var oldReplica *sbReplica
 	var oldReplicas map[string]*ovsdbclient.Client

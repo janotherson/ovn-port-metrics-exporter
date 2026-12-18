@@ -134,6 +134,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Exporter {
 		tlsCfg, err := ovsdbclient.LoadTLSConfig(cfg.OvnSSLCA, cfg.OvnSSLCert, cfg.OvnSSLKey)
 		if err != nil {
 			logger.Warn("ovn sb: failed to load explicit TLS config", "err", err)
+			loader.SetTLSConfig(nil)
 		} else {
 			loader.SetTLSConfig(tlsCfg)
 		}
@@ -375,12 +376,13 @@ func (e *Exporter) configureDiscoveredTLS(ovs *state.State, sbEndpoints, nbEndpo
 	if !hasSSLEndpoint(sbEndpoints) && !hasSSLEndpoint(nbEndpoints) {
 		return
 	}
-	if ovs.OvnSSLCA == "" && ovs.OvnSSLCert == "" && ovs.OvnSSLKey == "" {
+	if err := e.loader.ConfigureDiscoveredTLS(ovs.OvnSSLCA, ovs.OvnSSLCert, ovs.OvnSSLKey); err != nil {
+		e.warns.WarnOnce("ovs-tls-discover", func() {
+			e.logger.Warn("ovn sb: failed to load OVS-discovered TLS config", "err", err)
+		})
 		return
 	}
-	if err := e.loader.ConfigureDiscoveredTLS(ovs.OvnSSLCA, ovs.OvnSSLCert, ovs.OvnSSLKey); err != nil {
-		e.logger.Warn("ovn sb: failed to load OVS-discovered TLS config", "err", err)
-	}
+	e.warns.Clear("ovs-tls-discover", nil)
 }
 
 // Start launches a single non-blocking background warmup goroutine when
@@ -404,8 +406,23 @@ func (e *Exporter) warmup() {
 	if e.cfg.CacheSBMonitor && len(nbEps) == 0 {
 		if len(explicitSB) > 0 {
 			if !e.hasExplicitTLS() && hasSSLEndpoint(explicitSB) {
-				if ovs, err := e.loadOVSWarmup(); err == nil {
-					e.configureDiscoveredTLS(ovs, explicitSB, nil)
+				delay := 500 * time.Millisecond
+				for attempt := 0; attempt < 3 && e.startCtx.Err() == nil; attempt++ {
+					if ovs, err := e.loadOVSWarmup(); err == nil {
+						e.configureDiscoveredTLS(ovs, explicitSB, nil)
+						break
+					}
+					if attempt == 2 {
+						break
+					}
+					timer := time.NewTimer(delay)
+					select {
+					case <-e.startCtx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					delay *= 2
 				}
 			}
 			if e.startCtx.Err() != nil {

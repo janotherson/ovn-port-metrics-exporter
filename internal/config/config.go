@@ -68,8 +68,8 @@ type Config struct {
 	// pinned) tables are the unsnat/undnat stages — full bidirectional
 	// accounting: 13 (lr_in_unsnat) / 46 (lr_out_undnat) on 24.03, 13/49
 	// on 26.03 (empirically verified).
-	TableFIPDnat uint8 // FIP ingress matches (lr_in_unsnat): ip4.dst == FIP
-	TableFIPSnat uint8 // FIP egress matches (lr_out_undnat): ip4.src == internal
+	TableFIPDnat uint8 // FIP ingress matches (lr_in_unsnat): ip4.dst/ip6.dst == FIP
+	TableFIPSnat uint8 // FIP egress matches (lr_out_undnat): ip4.src/ip6.src == internal
 
 	// SB cache TTL (0 = load OVN SB on every scrape).
 	CacheSBTTL time.Duration
@@ -163,7 +163,7 @@ func Parse(argv []string) (*Config, error) {
 			"(ovn_fip_traffic_{packets,bytes}_total"+
 			"{chassis,router,fip,direction[,project_id]}): OpenFlow flows in the "+
 			"lr_in_unsnat / lr_out_undnat tables (auto-detected) match the FIP "+
-			"(ingress, ip4.dst) and the internal IP (egress, ip4.src) directly, so "+
+			"(ingress, ip4.dst/ip6.dst) and the internal IP (egress, ip4.src/ip6.src) directly, so "+
 			"the value is the "+
 			"true north-south traffic at the router termination point regardless of "+
 			"binding (including the keepalived case). Works on any node — gateway "+

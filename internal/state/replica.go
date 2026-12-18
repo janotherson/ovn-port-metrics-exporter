@@ -53,6 +53,7 @@ type sbReplica struct {
 	// Phase 1 client-side filtering drops non-FIP/default rows. Feeds State.RawLFRows.
 	lfRawUUIDs map[string]struct{}
 	built      *State // invalidated on any change
+	epoch      uint64 // bumped on endpoint change / reset / initial dump
 	gen        uint64 // bumped on every state mutation/reset
 	alive      bool
 	seeded     bool
@@ -198,6 +199,7 @@ func (r *sbReplica) setEndpoints(eps []string) {
 	r.clearRowsLocked()
 	r.lastTxnID = ""
 	r.built = nil
+	r.epoch++
 	r.gen++
 	r.mu.Unlock()
 	if oldCli != nil {
@@ -256,6 +258,15 @@ func (r *sbReplica) Snapshot() (*State, bool) {
 	}
 	if r.built != nil {
 		st := r.built
+		if r.fipEnabled {
+			rawLFRows := len(r.lfRawUUIDs)
+			if st.RawLFRows != rawLFRows && (rawLFRows == 0 || st.RawLFRows == 0) {
+				cp := *st
+				cp.RawLFRows = rawLFRows
+				r.built = &cp
+				st = r.built
+			}
+		}
 		r.mu.Unlock()
 		return st, true
 	}
@@ -277,6 +288,7 @@ func (r *sbReplica) Snapshot() (*State, bool) {
 		}
 	}
 	rawLFRows := len(r.lfRawUUIDs)
+	epoch := r.epoch
 	gen := r.gen
 	r.mu.Unlock()
 
@@ -291,13 +303,15 @@ func (r *sbReplica) Snapshot() (*State, bool) {
 		st.RawLFRows = rawLFRows
 	}
 	r.mu.Lock()
-	if r.alive && r.seeded && r.gen == gen {
-		r.built = st
+	if !r.alive || !r.seeded || r.epoch != epoch {
 		r.mu.Unlock()
-		return st, true
+		return nil, false
+	}
+	if r.gen == gen {
+		r.built = st
 	}
 	r.mu.Unlock()
-	return nil, false
+	return st, true
 }
 
 type lfUpdate struct {
@@ -525,6 +539,7 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 		r.seeded = true
 		r.seededAt = time.Now()
 		r.lastTxnID = txnID
+		r.epoch++
 	} else if !r.seeded && r.lastTxnID != "" && r.rows != nil && txnID != "" {
 		r.seeded = true
 		r.seededAt = time.Now()
@@ -666,6 +681,7 @@ func (r *sbReplica) setAliveLocked() {
 		r.lfRawUUIDs = nil
 	}
 	r.built = nil
+	r.epoch++
 	r.gen++
 }
 
@@ -938,6 +954,7 @@ func (r *sbReplica) Close() {
 	r.clearRowsLocked()
 	r.lastTxnID = ""
 	r.built = nil
+	r.epoch++
 	r.gen++
 	r.mu.Unlock()
 	if cli != nil {

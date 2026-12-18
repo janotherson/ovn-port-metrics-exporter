@@ -248,7 +248,7 @@ func parseEncapRow(r ovsdbclient.Row) (string, string) {
 
 func canonicalizeIP(s string) (string, bool) {
 	addr, err := netip.ParseAddr(s)
-	if err != nil || addr.Zone() != "" {
+	if err != nil || addr.Zone() != "" || addr.Is4In6() {
 		return "", false
 	}
 	return addr.String(), true
