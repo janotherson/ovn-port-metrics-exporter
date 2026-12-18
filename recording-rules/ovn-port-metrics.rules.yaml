@@ -16,8 +16,8 @@
 # "Drops by chassis (packets/s, topk 20, OFPST_PORT scope)") — a 10x+ scan
 # reduction vs the raw families. The main dashboard
 # (dashboards/ovn-port-metrics.json) still reads the RAW exporter families.
-# Do NOT disable the exporter rollups (--traffic.chassis-rollup) until every
-# consumer is rewired to the records.
+# Do NOT disable the exporter rollups (--traffic.chassis-rollup, default false in v0.6.0)
+# until every consumer is rewired to the records.
 #
 # Requirements for the records to be COMPLETE:
 #   1. Both traffic sections enabled on the exporters: --router-ports.enabled
@@ -78,4 +78,4 @@ groups:
       # ovn_netdev_* families, so when panels are rewired to this record
       # the displayed value intentionally drops (~2-3x compared to summing all drop families).
       - record: ovn:chassis_drops:rate5m
-        expr: sum by (environment, bundle, chassis) (rate(ovn_interface_receive_dropped_total[5m])) + sum by (environment, bundle, chassis) (rate(ovn_interface_transmit_dropped_total[5m]))
+        expr: sum by (environment, bundle, chassis) (rate(ovn_bridge_port_receive_dropped_total[5m])) + sum by (environment, bundle, chassis) (rate(ovn_bridge_port_transmit_dropped_total[5m]))
