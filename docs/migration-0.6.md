@@ -13,7 +13,21 @@
 |---|---|---|---|---|
 | `--cms` | `ORE_CMS` | _(none)_ | `"none"` | Allowed values: `"none"` \| `"openstack"`. Unknown values fail startup. There is no `"auto"` mode and no cross-CMS fallback chain. **OpenStack clusters must set `--cms=openstack`.** |
 | `--traffic.chassis-rollup` | `ORE_TRAFFIC_CHASSIS_ROLLUP` | `true` | `false` | Changed from opt-out to opt-in in favor of `recording-rules/ovn-port-metrics.rules.yaml`. Gates `ovn_router_traffic_*` and `ovn_network_traffic_*`. `ovn_chassis_vm_traffic_*` remains emitted whenever `--vm-ports.enabled=true`. |
+| `--ovn.ssl-ca` | `ORE_OVN_SSL_CA` | _(none)_ | `""` | CA certificate PEM path for OVSDB `ssl:` endpoints (empty = system roots). Validated fail-fast at startup; TLS 1.2+ enforced. |
+| `--ovn.ssl-cert` | `ORE_OVN_SSL_CERT` | _(none)_ | `""` | Client certificate PEM path for OVSDB `ssl:` mTLS endpoints (must be set together with `--ovn.ssl-key`). |
+| `--ovn.ssl-key` | `ORE_OVN_SSL_KEY` | _(none)_ | `""` | Client private key PEM path for OVSDB `ssl:` mTLS endpoints (must be set together with `--ovn.ssl-cert`). |
+| `--log.format` | `ORE_LOG_FORMAT` | _(none)_ | `"text"` | Structured `log/slog` output format: `"text"` or `"json"`. Pairs with `--log.level` (`"info"` \| `"debug"`). |
+| `--scrape.coalesce` | `ORE_SCRAPE_COALESCE` | _(none)_ | `0` | Optional TTL for reusing a completed scrape result across rapid or concurrent scrapes (e.g. `5s`). `0` disables TTL reuse; in-flight sharing is always active. |
 | `cmd/loaddebug --cms` | _(CLI flag only)_ | _(none)_ | `"none"` | Debug CLI accepts `--cms=none\|openstack` (default `"none"`). |
+| `cmd/loaddebug --ovn.ssl-{ca,cert,key}` | _(CLI flags only)_ | _(none)_ | `""` | Debug CLI accepts TLS/mTLS PEM paths for `ssl:` OVSDB endpoints. |
+
+### Operational & behavioral changes in `v0.6.0`
+
+- **OVSDB `ssl:` / mTLS endpoints**: `--ovn.sb-endpoint` and `--ovn.nb-endpoint` (and `cmd/loaddebug`) now accept `ssl:<host>:<port>`. TLS 1.2+ is enforced, `--ovn.ssl-cert` and `--ovn.ssl-key` are validated symmetrically and fail-fast at startup, and when no explicit TLS flags are set on an `ssl:` endpoint, the exporter auto-discovers certificate paths from the local OVSDB `SSL` table (`ca_cert`, `certificate`, `private_key`).
+- **Structured logging (`log/slog`)**: set `--log.format=json` (`ORE_LOG_FORMAT=json`) for JSON logs; `--log.level` accepts `info` (default) or `debug`. OVSDB client warnings now emit via `log/slog`.
+- **`/readyz` readiness endpoint & startup warmup**: `/readyz` returns `200 OK` (`ok\n`) when traffic sections are disabled, or once the SB monitor replica is healthy/seeded or a snapshot is loaded (`503 Service Unavailable`, `not ready\n` while cold/unseeded). `/readyz` is now reserved alongside `/healthz` — using `--web.metrics-path=/readyz` fails startup. `Exporter.Start()` performs non-blocking background warmup before serving requests.
+- **In-flight scrape coalescing & concurrency cap**: overlapping scrapes share one in-flight collection cycle (with detached `--scrape.budget` context and `recordOnce` side-effect dedup so warnings and `ovn_port_metrics_scrape_errors_total` are never double-counted). Concurrent HTTP metric requests are capped by a semaphore (`4`; excess requests receive `503 Service Unavailable`).
+- **IPv6 FIP (`dnat_and_snat`) support**: `--traffic.fip` now accounts for both IPv4 and IPv6 floating IPs with strict address-family matching, RFC 5952 canonicalization, and exact `/128` OpenFlow matching (masked prefixes and IPv4-mapped IPv6 are rejected).
 
 ### Behavioral changes for `--cms=none` vs `--cms=openstack`
 

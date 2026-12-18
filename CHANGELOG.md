@@ -6,12 +6,22 @@ Breaking release separating CMS metadata enrichment from the OVN core behind exp
 
 ### Added
 
-- **Pluggable CMS metadata adapter interface (`internal/state/cms.go`)**: introduced the `CMS` interface, `NewCMS(name)` factory (`"none"` | `"openstack"`), `State.CMS()`/`SetCMS()`, and `Loader.CMS`, isolating Neutron/Nova/Octavia enrichment from the native OVN core.
+- **Pluggable CMS metadata adapter interface (`internal/state/cms.go`)**: introduced the `CMS` interface, `LabelSchema`, `ValidateCMS`, `AlignLabelValues`, `NewCMS(name)` factory (`"none"` | `"openstack"`), `State.CMS()`/`SetCMS()`, and `Loader.CMS`, isolating Neutron/Nova/Octavia enrichment from the native OVN core.
 - **`--cms` (`ORE_CMS`) flag**: added to `ovn-port-metrics-exporter` and `cmd/loaddebug`, defaulting to `"none"`. Allowed values are `"none"` (strictly native OVN) and `"openstack"` (Neutron/Nova/Octavia); unknown values fail startup with no `"auto"` mode or cross-CMS fallback chains.
-- **Native OVN VM addresses (`Loader.NeedPortMAC`)**: when `--vm-ports.enabled=true` and `--cms=none`, SB queries automatically include `Port_Binding.mac` (even with `--traffic.fip=false`) so `ovn_vm_port_info{addresses=...}` is populated without Neutron.
+- **Native OVN addresses (`Loader.NeedPortMAC`)**: when (`--router-ports.enabled=true` or `--vm-ports.enabled=true`) and `--cms=none`, SB queries automatically include `Port_Binding.mac` (even with `--traffic.fip=false`) so `ovn_router_port_info{addresses=...}` and `ovn_vm_port_info{addresses=...}` are populated without Neutron.
+- **OVSDB `ssl:` / mTLS support (`internal/ovsdbclient/tls.go`)**: added `--ovn.ssl-ca` (`ORE_OVN_SSL_CA`), `--ovn.ssl-cert` (`ORE_OVN_SSL_CERT`), and `--ovn.ssl-key` (`ORE_OVN_SSL_KEY`) to the exporter and `cmd/loaddebug`, with TLS 1.2+ enforcement, symmetric cert/key validation, startup fail-fast checks, `ssl:<host>:<port>` support for `--ovn.sb-endpoint` / `--ovn.nb-endpoint`, and automatic local OVSDB `SSL` table discovery (`ca_cert`, `certificate`, `private_key`) when explicit flags are unset.
+- **Structured logging (`log/slog`)**: added `--log.format=text|json` (`ORE_LOG_FORMAT`, default `"text"`) alongside `--log.level=info|debug`, and migrated `ovsdbclient` warnings to `log/slog`.
+- **`/readyz` readiness endpoint & non-blocking startup warmup**: `/readyz` returns `200 OK` (`ok\n`) when traffic sections are disabled, or when the SB monitor replica is healthy/seeded or a snapshot is loaded (`503 Service Unavailable`, `not ready\n` while cold/unseeded); reserved alongside `/healthz` against `--web.metrics-path`. `Exporter.Start()` kicks off non-blocking background warmup before serving requests.
+- **In-flight scrape coalescing & `--scrape.coalesce` (`ORE_SCRAPE_COALESCE`, default `0`)**: overlapping scrapes share one in-flight `scrapeFlight` (running with a detached `ScrapeBudget` context and `recordOnce` side-effect dedup so warnings and error counters are never double-counted); optional short TTL reuse when `--scrape.coalesce > 0`; per-request `Exporter.CollectorFor(ctx)` context-aware collector; bounded concurrent HTTP scrape semaphore (`4`, returning `503 Service Unavailable` when full).
+- **IPv6 FIP (`dnat_and_snat`) support**: added `ip6.dst`/`ip6.src` + `ct_dnat`/`ct_snat` parsing with strict address-family parity and RFC 5952 canonicalization (`internal/state/fip.go`, `sb.go`), exact `/128` `OXM_OF_IPV6_SRC`/`OXM_OF_IPV6_DST` matchers rejecting masked prefixes and IPv4-mapped IPv6 (`internal/ofclient/client.go`), and `IPDst()`/`IPSrc()` matching (`internal/collector/fiptables_detect.go`).
+- **Parsed-row caching in `sbReplica`**: caches immutable per-UUID parsed `*Datapath`/`*Port`/chassis/encap/LF records during `applyCond` so `Snapshot()` only links and indexes pre-parsed records, shallow-copying `*Port` on out-of-order `DPKey` resolution or `tunnel_key` changes.
+- **Enhanced dashboard & recording-rules parity test (`internal/collector/dashboard_parity_test.go`)**: added PromQL selector/grouping/join label checks (including `label_replace`/`label_join`) and strict structural YAML validation of `recording-rules/ovn-port-metrics.rules.yaml`.
 - **Migration guide**: added [`docs/migration-0.6.md`](docs/migration-0.6.md) covering flag defaults, metric/label renames, CMS label scoping, and before/after PromQL and alerting rules.
 
 ### Changed
+
+- **Slimmed `CMS` interface**: replaced per-adapter router-port traversal with `PortNetworkFallback` and `Labels() LabelSchema`, hoisting shared `RouterPortAddresses` / `RouterPortNetwork` traversal into `State` (`internal/state/model.go`).
+- **Decomposed package layouts**: split monolithic files into `internal/state/{model,sb,ovs,loader,cms,fip,replica}.go` and `internal/collector/{exporter,scrape,emit_traffic,emit_bridge,netdev,fip_detector,warn,fiptables_detect,tableinfo}.go`.
 
 - **BREAKING (`--cms` default):** `--cms` defaults to `"none"`, which disables OpenStack heuristics (`neutron:*`, `lrp-<uuid>`, `external_ids:name2`, `octavia*`, `compute:*`) and omits CMS-scoped labels from metric label sets. OpenStack deployments must set `--cms=openstack` (or `ORE_CMS=openstack`).
 - **BREAKING (`--traffic.chassis-rollup` default):** flipped `--traffic.chassis-rollup` (`ORE_TRAFFIC_CHASSIS_ROLLUP`) default from `true` to `false` (opt-in in favor of `recording-rules/ovn-port-metrics.rules.yaml`); gates `ovn_router_traffic_*` and `ovn_network_traffic_*`.
@@ -24,6 +34,11 @@ Breaking release separating CMS metadata enrichment from the OVN core behind exp
   - `ovn_port_metrics_cache_{hits,misses}_total{cache="sb"}` -> `ovn_port_metrics_sb_cache_{hits,misses}_total{chassis}`
   - `ovn_port_metrics_up` and `ovn_port_metrics_series_emitted`: renamed label `kind` -> `section` and values `"fip-router"` -> `"fip"`, `"interface"` -> `"bridge_port"`.
 - **Dashboards & rules:** migrated `dashboards/ovn-port-metrics.json`, `dashboards/ovn-port-metrics-rules.json`, `dashboards/ovn-port-metrics-fip.json`, and `recording-rules/ovn-port-metrics.rules.yaml` to the `v0.6.0` metric and label schema.
+
+### Removed
+
+- **Global `ovsdbclient.Shared` singleton**: replaced by `Loader`-owned persistent OVSDB clients closed in `Loader.Close()`.
+- **Legacy `PushScrapeContext` queue shim**: replaced by the per-request context-aware collector (`Exporter.CollectorFor(r.Context())`).
 
 ## v0.5.2 (2026-12-18)
 

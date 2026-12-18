@@ -56,7 +56,7 @@ allowed values: `"none"` | `"openstack"`; unknown values fail startup with no
 | Datapath display name | `Datapath_Binding.external_ids:name` | `external_ids:name2` if non-empty, else `external_ids:name` |
 | Join LSP → LRP (`ResolvePeerLRP`) | NB `options:router-port` (if configured) → `options:peer` | NB `options:router-port` (if configured) → `lrp-<lsp>` → `options:peer` → `neutron:device_id` == LR `name` |
 | LRP / `cr-` → Switch LSP (`ResolvePeerLSP`) | `options:peer` (dereferencing `chassisredirect` first) | Dereference `chassisredirect` → strip `lrp-` prefix first → `options:peer` |
-| Port & router `addresses` | `Port_Binding.mac` and `options:virtual-ip` (SB queries automatically include `Port_Binding.mac` when `--vm-ports.enabled=true` and `--cms=none`) | `neutron:cidrs` first, falling back to `Port_Binding.mac` / `options:virtual-ip` |
+| Port & router `addresses` | `Port_Binding.mac` and `options:virtual-ip` (SB queries automatically include `Port_Binding.mac` when `--router-ports.enabled=true` or `--vm-ports.enabled=true` and `--cms=none`) | `neutron:cidrs` first, falling back to `Port_Binding.mac` / `options:virtual-ip` |
 | Router port `network` | Display name of switch datapath (own or peer LSP's datapath) | Display name of switch datapath, else `neutron:network_name` |
 | Duplicate VM info tie-break | Deterministic UUID order | Prefer port with non-empty `neutron:device_id`, else UUID order |
 | CMS labels (`ext_gw`, `project_id`, `device_id`, `fip`, `port_name`, `entry_kind`) | **Absent** (omitted from metric label sets) | **Present** (populated from `neutron:*` `external_ids`) |
@@ -90,7 +90,7 @@ labels are absent on the other kind, and CMS-scoped labels are omitted unless
 - `ovn_vm_port_info{chassis,port,network,addresses[,project_id,device_id,fip]}` (gauge):
   VM port inventory. `addresses` come from `Port_Binding.mac` /
   `options:virtual-ip` under `--cms=none` (via `Loader.NeedPortMAC` when
-  `--vm-ports.enabled=true`), or `neutron:cidrs` under `--cms=openstack`.
+  `--router-ports.enabled=true` or `--vm-ports.enabled=true`), or `neutron:cidrs` under `--cms=openstack`.
   `project_id`, `device_id`, and `fip` are emitted only under `--cms=openstack`.
 
 Fleet-level rollups — the same traffic, aggregated at the exporter so
@@ -138,9 +138,12 @@ opt-in with `--traffic.fip`):
 - `ovn_fip_traffic_{packets,bytes}_total{chassis,router,fip,direction[,project_id]}`
   (gate `--traffic.fip`) — the exact north-south counters at the router
   termination point: flows matching the addresses themselves (ingress,
-  `ip4.dst == FIP`; egress, `ip4.src ==` the FIP's internal address), so
+  `ip4.dst`/`ip6.dst == FIP`; egress, `ip4.src`/`ip6.src ==` the FIP's internal address), so
   the value never depends on where the FIP is
-  bound. Distributed vantage: works on ANY node — gateway nodes report the
+  bound. Both IPv4 and IPv6 `dnat_and_snat` FIPs are supported with strict
+  address-family matching, RFC 5952 canonicalization, and exact `/32` or `/128`
+  OpenFlow matching (masked prefixes and IPv4-mapped IPv6 are rejected).
+  Distributed vantage: works on ANY node — gateway nodes report the
   external leg, compute nodes the DVR leg — and the fleet total for a FIP
   is `sum by (fip)` across `chassis` (each packet passes exactly one
   realization). The FIP inventory is parsed from the OVN **Southbound**
@@ -150,7 +153,7 @@ opt-in with `--traffic.fip`):
   flow-table dumps per scrape on every chassis where the router datapath
   is realized; the table numbers are **auto-detected** from the switch's
   live flows: one all-tables dump at startup fingerprints the
-  unsnat/undnat flow shapes (`ip` match on an inventory address with a
+  unsnat/undnat flow shapes (`ip`/`ip6` match on an inventory address with a
   bare `ct(...,nat)` action) against the SB inventory, the resolved pair
   is cached and re-detected only when the flows silently vanish (e.g.
   after an OVN upgrade — a WARN logs the old→new table change), so the
@@ -331,8 +334,12 @@ external relabel labels `environment` and `bundle` on scraped series.
 ```
 # --cms: "none" (default, native OVN) or "openstack" (Neutron / Nova / Octavia).
 # --ovn.sb-endpoint: empty by default: auto-discovered from OVS
-# external_ids:ovn-remote; set explicitly (unix:<path> / tcp:<host>:<port>)
-# to override.
+# external_ids:ovn-remote; set explicitly (unix:<path>, tcp:<host>:<port>,
+# or ssl:<host>:<port>) to override.
+# --ovn.ssl-ca / --ovn.ssl-cert / --ovn.ssl-key: optional PEM files for OVSDB
+# ssl: TLS/mTLS endpoints (TLS 1.2+ enforced; cert and key must be set together).
+# When unset and an ssl: endpoint is used, paths are auto-discovered from the
+# local OVSDB SSL table (ca_cert, certificate, private_key).
 # --ovn.sb-endpoint-order: candidate order for multi-endpoint HA lists:
 # random (default) shuffles once per process; an endpoint that disappears
 # from the advertised lists and returns draws a fresh rank (sticky-random,
@@ -376,16 +383,25 @@ queries — leave them on unless their series are truly not needed.
 All flags have `ORE_*` environment variable fallbacks (see `--help`; the
 prefix is a legacy of the original project name, kept for compatibility).
 
-Other flags worth knowing: `--cache.sb-ttl` (SB snapshot TTL, default 30s),
-`--scrape.budget` (wall-time budget for one scrape cycle), `--of.table.log-to-phy`
-/ `--of.table.phy-to-log` / `--of.table.fip-dnat` / `--of.table.fip-snat` (flow
-table numbers), `--web.metrics-path` (metrics URL path), `--chassis`
-(chassis label override), `--log.level`, `--netdev.sysfs` (sysfs root for
-the geneve device counters) — see `--help` for the full list.
+Other flags worth knowing: `--ovn.ssl-ca` / `--ovn.ssl-cert` / `--ovn.ssl-key`
+(OVSDB `ssl:` TLS/mTLS PEM paths, `ORE_OVN_SSL_CA` / `ORE_OVN_SSL_CERT` /
+`ORE_OVN_SSL_KEY`; TLS 1.2+ enforced, cert and key validated symmetrically and
+fail-fast at startup, with automatic fallback to the local OVSDB `SSL` table),
+`--cache.sb-ttl` (SB snapshot TTL, default 30s),
+`--scrape.budget` (wall-time budget for one scrape cycle), `--scrape.coalesce`
+(`ORE_SCRAPE_COALESCE`, default `0`: optional TTL to reuse a completed scrape
+result across rapid/concurrent scrapes; in-flight sharing is always active),
+`--of.table.log-to-phy` / `--of.table.phy-to-log` / `--of.table.fip-dnat` /
+`--of.table.fip-snat` (flow table numbers), `--web.metrics-path` (metrics URL
+path), `--chassis` (chassis label override), `--log.level` (`info` | `debug`,
+default `info`), `--log.format` (`ORE_LOG_FORMAT`, `text` | `json`, default
+`text`, backed by `log/slog`), `--netdev.sysfs` (sysfs root for the geneve
+device counters) — see `--help` for the full list.
 
 HTTP endpoints:
-- `<web.metrics-path>` (default `/metrics`, matched strictly — unrelated paths return `404`)
-- `/healthz` — lightweight liveness probe returning `200 OK` with body `ok\n` (cannot be overridden by `--web.metrics-path`)
+- `<web.metrics-path>` (default `/metrics`, matched strictly — unrelated paths return `404`). Concurrent HTTP scrape requests are bounded by a semaphore (`4`; excess requests receive `503 Service Unavailable`). Overlapping scrapes share one in-flight collection cycle (with detached scrape-budget context and once-only side-effect recording so errors/logs are never double-counted).
+- `/healthz` — lightweight liveness probe returning `200 OK` with body `ok\n` (reserved; rejected as `--web.metrics-path`).
+- `/readyz` — readiness probe returning `200 OK` (`ok\n`) when all traffic sections are disabled, or when the SB monitor replica is healthy/seeded or a snapshot is loaded; returns `503 Service Unavailable` (`not ready\n`) while cold/unseeded (reserved; rejected as `--web.metrics-path`). On startup, `Exporter.Start()` triggers non-blocking background warmup before serving requests.
 
 The binary reports its build version with `--version` (stamped via `-ldflags -X main.version`, falling back to `runtime/debug.ReadBuildInfo` module version when built without `-ldflags`).
 
@@ -428,17 +444,18 @@ Requires access to:
 - `<ovs.rundir>/<bridge>.mgmt` — OpenFlow stats (local unix socket;
   counters are per-chassis, so the exporter must run on every chassis),
 - `<ovs.rundir>/db.sock` — chassis system-id, ofport↔iface-id mapping,
-- OVN SB endpoint (`unix:` or `tcp:`) — metadata enrichment,
-- OVN NB endpoint (optional, see above).
+- OVN SB endpoint (`unix:`, `tcp:`, or `ssl:`) — metadata enrichment,
+- OVN NB endpoint (optional, see above; supports `unix:`, `tcp:`, or `ssl:`).
 
 `cmd/loaddebug` loads SB state directly (via one-shot `select` by default, or
 `monitor_cond_since` with `--monitor`) from one or more comma-separated
 endpoints and prints resolved datapaths, ports, pre-filter `Logical_Flow` rows (`lf_rows`), FIPs, and skipped-row counts
 for troubleshooting (`unix:/run/ovn/ovnsb_db.sock` by default; `--cms` defaults
-to `"none"`; also warns on stderr if `--fip` sees `lf_rows=0` while logical routers exist):
+to `"none"`; supports `ssl:` endpoints via `--ovn.ssl-ca`, `--ovn.ssl-cert`,
+and `--ovn.ssl-key`; also warns on stderr if `--fip` sees `lf_rows=0` while logical routers exist):
 
 ```
-go run ./cmd/loaddebug [--cms=none|openstack] [--monitor] [--fip=false] [--omit-vifs] [--ovn.nb-endpoint=...] [sb-endpoint[,sb-endpoint...]]
+go run ./cmd/loaddebug [--cms=none|openstack] [--monitor] [--fip=false] [--omit-vifs] [--ovn.nb-endpoint=...] [--ovn.ssl-ca=...] [--ovn.ssl-cert=...] [--ovn.ssl-key=...] [sb-endpoint[,sb-endpoint...]]
 ```
 
 ## Implementation notes

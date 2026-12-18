@@ -10,6 +10,15 @@ unifying the Prometheus metric/label schema.
 |---|---|---|---|---|
 | `--cms` | `ORE_CMS` | _(none)_ | `"none"` | Allowed values: `"none"` \| `"openstack"`. Unknown value fails startup. Also added to `cmd/loaddebug` (default `"none"`). No `"auto"` mode and no cross-CMS fallback chains. |
 | `--traffic.chassis-rollup` | `ORE_TRAFFIC_CHASSIS_ROLLUP` | `true` | `false` | Opt-in in favor of `recording-rules/`. Gates `ovn_router_traffic_*` and `ovn_network_traffic_*`. |
+| `--ovn.ssl-ca` | `ORE_OVN_SSL_CA` | _(none)_ | `""` | CA certificate PEM path for OVSDB `ssl:` endpoints (empty = system roots). Also in `cmd/loaddebug`. |
+| `--ovn.ssl-cert` | `ORE_OVN_SSL_CERT` | _(none)_ | `""` | Client certificate PEM path for OVSDB `ssl:` mTLS endpoints (must be set with `--ovn.ssl-key`). Also in `cmd/loaddebug`. |
+| `--ovn.ssl-key` | `ORE_OVN_SSL_KEY` | _(none)_ | `""` | Client private key PEM path for OVSDB `ssl:` mTLS endpoints (must be set with `--ovn.ssl-cert`). Also in `cmd/loaddebug`. |
+| `--log.format` | `ORE_LOG_FORMAT` | _(none)_ | `"text"` | Structured `log/slog` output format: `"text"` or `"json"`. Pairs with `--log.level` (`"info"` \| `"debug"`). |
+| `--scrape.coalesce` | `ORE_SCRAPE_COALESCE` | _(none)_ | `0` | Optional TTL for reusing a completed scrape result across rapid/concurrent scrapes; `0` disables TTL reuse (in-flight sharing is always active). |
+
+`--ovn.sb-endpoint` and `--ovn.nb-endpoint` (plus `cmd/loaddebug`) accept
+`ssl:<host>:<port>` alongside `unix:<path>` and `tcp:<host>:<port>`. `/readyz`
+is added and reserved alongside `/healthz` against `--web.metrics-path`.
 
 `Loader.NeedPortMAC` is set to `(cfg.RouterPortsEnabled || cfg.VMPortsEnabled) && cfg.CMS == "none"` so
 `sbTablesWithOpts` and `sbMonitorRequests` include the `"mac"` column on
@@ -19,28 +28,37 @@ and VM `addresses` without Neutron).
 ## 2. CMS Adapter Interface (`internal/state/cms.go`)
 
 ```go
+type LabelSchema struct {
+	RouterPortInfo []string
+	VMPortInfo     []string
+	FIPInfo        []string
+	FIPTraffic     []string
+}
+
 type CMS interface {
 	Name() string
 	DatapathDisplayName(dp *Datapath) string
 	ResolvePeerLRP(lsp *Port, st *State) (lrpName string, routerDP *Datapath, ok bool)
 	ResolvePeerLSP(lrp *Port, st *State) (*Port, bool)
 	PortAddresses(p *Port) []string
-	RouterPortAddresses(p *Port, st *State) []string
-	RouterPortNetwork(p *Port, st *State) string
+	PortNetworkFallback(p *Port) string
 	PreferVMInfoPort(a, b *Port) int
 
-	RouterPortInfoLabels() []string
+	Labels() LabelSchema
 	RouterPortInfoValues(p *Port) []string
-	VMPortInfoLabels() []string
 	VMPortInfoValues(p *Port) []string
-	FIPInfoLabels() []string
 	FIPInfoValues(p *Port) []string
-	FIPTrafficLabels() []string
 	FIPTrafficValues(st *State, fip FIP) []string
 }
 
-func NewCMS(name string) (CMS, error) // accepts "none" and "openstack"
+func ValidateCMS(c CMS) error
+func AlignLabelValues(vals []string, want int) []string
+func NewCMS(name string) (CMS, error) // accepts "none" and "openstack"; runs ValidateCMS
 ```
+
+Shared router-port traversal (`State.RouterPortAddresses(p *Port)` and
+`State.RouterPortNetwork(p *Port)`) is hoisted into `internal/state/model.go`;
+adapters supply only `PortAddresses` and `PortNetworkFallback`.
 
 ### `none` adapter (default — strictly native OVN)
 - Zero references to `neutron:*`, `lrp-<uuid>`, `external_ids:name2`, `octavia*`, or `compute:*`.
@@ -48,10 +66,9 @@ func NewCMS(name string) (CMS, error) // accepts "none" and "openstack"
 - `ResolvePeerLRP`: checks optional NB `lspRouterPort` first (when `--ovn.nb-endpoint` is set), then native `options:peer` -> `PortByName[peer]` -> logical-router datapath.
 - `ResolvePeerLSP`: checks native `options:peer` (dereferencing `chassisredirect` via `PeerName` first) -> `PortByName[peer]` on a logical-switch datapath.
 - `PortAddresses`: returns deduplicated `p.Addresses` (parsed from native `Port_Binding.mac` and `options:virtual-ip`).
-- `RouterPortAddresses`: resolves peer LSP via `ResolvePeerLSP` and returns `PortAddresses(lsp)` (falling back to `PortAddresses(p)`).
-- `RouterPortNetwork`: if `p` lives on a logical switch, returns `DatapathDisplayName(dp)`; else resolves peer LSP via `ResolvePeerLSP` and returns `DatapathDisplayName(switchDP)`; else `""`.
+- `PortNetworkFallback`: returns `""`.
 - `PreferVMInfoPort`: returns `0` (falls through to UUID tiebreak).
-- All 4 `*Labels()` and `*Values()` methods return `nil`.
+- `Labels()` returns `LabelSchema{}` and all 4 `*Values()` methods return `nil`.
 
 ### `openstack` adapter (Neutron / Nova / Octavia)
 - Evaluates OpenStack rules deterministically and **first**:
@@ -59,14 +76,13 @@ func NewCMS(name string) (CMS, error) // accepts "none" and "openstack"
   - `ResolvePeerLRP`: NB `lspRouterPort` (if configured) -> `lrp-<lsp.LogicalPort>` -> `options:peer` -> `neutron:device_id` matched against LR `Datapath.Name` (returning `lrpName=""` on router-level match, preserving `0.5.x` behavior).
   - `ResolvePeerLSP`: dereferences `chassisredirect` via `PeerName`, checks `lrp-<uuid>` stripped name first, then `options:peer` -> logical-switch datapath.
   - `PortAddresses`: space-separated deduplicated `neutron:cidrs` first, else `p.Addresses`.
-  - `RouterPortAddresses`: resolves switch-side peer via `ResolvePeerLSP` (preferring peer with non-empty `PortAddresses`), else `PortAddresses(p)`.
-  - `RouterPortNetwork`: if `p` lives on a logical switch, returns `DatapathDisplayName(dp)`; else resolves switch-side peer via `ResolvePeerLSP` and returns `DatapathDisplayName(switchDP)`; else `p.ExternalIDs["neutron:network_name"]`.
+  - `PortNetworkFallback`: returns `p.ExternalIDs["neutron:network_name"]`.
   - `PreferVMInfoPort`: prefers port with non-empty `neutron:device_id` (returns `1` if `a` wins, `-1` if `b` wins, `0` on tie).
-  - Extra CMS labels & values:
-    - `RouterPortInfoLabels()` = `["ext_gw"]`, value = `strings.ToLower(p.ExternalIDs["neutron:is_ext_gw"])`
-    - `VMPortInfoLabels()` = `["project_id", "device_id", "fip"]`, values = `neutron:project_id`, `neutron:device_id`, `neutron:port_fip`
-    - `FIPInfoLabels()` = `["project_id", "port_name", "entry_kind", "device_id"]`, values = `neutron:project_id`, `neutron:port_name`, `entryKind(neutron:device_owner)` (`octavia*` -> `"lb"`, `compute:*` -> `"vm"`, else `""`), `neutron:device_id`
-    - `FIPTrafficLabels()` = `["project_id"]`, value = `neutron:project_id` from first workload candidate (`Type == ""` or `"virtual"`) in `st.FIPPortCandidates(fip)`
+  - Extra CMS labels (`Labels()`) & values:
+    - `RouterPortInfo`: `["ext_gw"]`, value = `strings.ToLower(p.ExternalIDs["neutron:is_ext_gw"])`
+    - `VMPortInfo`: `["project_id", "device_id", "fip"]`, values = `neutron:project_id`, `neutron:device_id`, `neutron:port_fip`
+    - `FIPInfo`: `["project_id", "port_name", "entry_kind", "device_id"]`, values = `neutron:project_id`, `neutron:port_name`, `entryKind(neutron:device_owner)` (`octavia*` -> `"lb"`, `compute:*` -> `"vm"`, else `""`), `neutron:device_id`
+    - `FIPTraffic`: `["project_id"]`, value = `neutron:project_id` from first workload candidate (`Type == ""` or `"virtual"`) in `st.FIPPortCandidates(fip)`
 
 ## 3. State & Loader Wiring
 
@@ -107,10 +123,30 @@ func NewCMS(name string) (CMS, error) // accepts "none" and "openstack"
 ### Recording Rules
 - `ovn:chassis_drops:rate5m` in `recording-rules/ovn-port-metrics.rules.yaml` switches from `ovn_interface_{receive,transmit}_dropped_total` to `ovn_bridge_port_{receive,transmit}_dropped_total`.
 
-## 5. Planned Commit Sequence (`feat/v0.6.0`)
+## 5. Additional `v0.6.0` Capabilities & Hardening (Landed)
+
+- **OVSDB `ssl:` / mTLS**: `internal/ovsdbclient/tls.go` (`LoadTLSConfig`, TLS 1.2+ enforcement, symmetric cert/key validation), startup fail-fast validation, `ssl:` endpoints for SB/NB and `cmd/loaddebug`, and automatic local OVSDB `SSL` table discovery (`ca_cert`, `certificate`, `private_key`).
+- **Structured logging (`log/slog`)**: `--log.format=text|json` (`ORE_LOG_FORMAT`, default `text`), `--log.level=info|debug`, and `ovsdbclient` warnings migrated to `log/slog`.
+- **`/readyz` & non-blocking startup warmup**: `/readyz` returns `200 ok` when traffic sections are disabled or when the SB monitor replica is healthy/seeded or a snapshot is loaded (`503 not ready` while cold/unseeded); reserved alongside `/healthz`; warmed asynchronously via `Exporter.Start()`.
+- **In-flight scrape coalescing & bounded concurrency**: overlapping scrapes share one `scrapeFlight` with a detached `ScrapeBudget` context and `recordOnce` side-effect dedup; optional TTL reuse via `--scrape.coalesce`; per-request `Exporter.CollectorFor(ctx)` replacing `PushScrapeContext`; HTTP semaphore capped at `4` (`503` when full).
+- **IPv6 FIP (`dnat_and_snat`) support**: `ip6.dst`/`ip6.src` + `ct_dnat`/`ct_snat` parsing with strict family matching and RFC 5952 canonicalization (`internal/state/fip.go`, `sb.go`), exact `/128` `OXM_OF_IPV6_SRC`/`OXM_OF_IPV6_DST` matching rejecting masked prefixes and IPv4-mapped IPv6 (`internal/ofclient/client.go`), and `IPDst()`/`IPSrc()` matching (`internal/collector/fiptables_detect.go`).
+- **Architectural cleanup & reliability**:
+  - Slimmed `CMS` interface with `PortNetworkFallback`, `Labels() LabelSchema`, `ValidateCMS`, `AlignLabelValues`, and router-port traversal hoisted into `State`.
+  - Parsed-row caching in `sbReplica` (immutable per-UUID records, shallow-copy `*Port` on out-of-order `DPKey` resolution).
+  - Removal of global `ovsdbclient.Shared` singleton (`Loader`-owned persistent OVS clients closed in `Loader.Close()`).
+  - Decomposed file layouts: `internal/state/{model,sb,ovs,loader,cms,fip,replica}.go` and `internal/collector/{exporter,scrape,emit_traffic,emit_bridge,netdev,fip_detector,warn,fiptables_detect,tableinfo}.go`.
+  - Enhanced `internal/collector/dashboard_parity_test.go` with PromQL selector/grouping/join label checks and strict structural YAML validation of `recording-rules/ovn-port-metrics.rules.yaml`.
+
+## 6. Commit Sequence (`feat/v0.6.0`)
 
 1. `docs: add v0.6.0 implementation plan and metric schema`
 2. `feat(cms,config,state): add pluggable CMS adapter interface with none and openstack profiles`
 3. `refactor(dashboards,rules): migrate dashboards and recording rules to 0.6.0 metrics`
 4. `docs: add 0.6.0 migration guide and update architecture, README, and CHANGELOG`
 5. `feat(collector)!: unify metric names, CMS-scoped labels, and dashboard parity check`
+6. `fix(config,collector,docs): address v0.6.0 audit findings (NeedPortMAC, help text, sections)`
+7. `feat(ovsdbclient): add ssl:/mTLS support and migrate warnings to log/slog`
+8. `feat(ofclient): add OpenFlow 1.3 IPv6 src/dst OXM matchers`
+9. `feat(config): add TLS/mTLS, log format, scrape coalesce flags and /readyz reservation`
+10. `refactor(state): decompose state, add TLS/IPv6 FIPs, parsed-row cache, and CMS schema validation`
+11. `refactor(collector,main): decompose collector, add coalescing/slog/TLS/readyz/IPv6 FIPs`

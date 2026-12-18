@@ -34,17 +34,29 @@ would be double-counted.
 
 ## Layer 2 — metadata: OVN SB, local OVS DB, and CMS adapters
 
-`internal/ovsdbclient` is a minimal RFC 7047 JSON-RPC client (`SelectMulti`,
-`MonitorCond`, no third-party OVSDB libraries). `internal/state` assembles a snapshot
-through the `Loader` and attaches the selected `CMS` metadata adapter
-(`internal/state/cms.go`, `--cms=none|openstack`, default `"none"`):
+`internal/ovsdbclient` is a minimal RFC 7047 JSON-RPC client supporting
+`unix:`, `tcp:`, and `ssl:` (TLS 1.2+ / mTLS via `internal/ovsdbclient/tls.go`
+`LoadTLSConfig`) with structured `log/slog` logging (`ClientOptions`). The old
+global `ovsdbclient.Shared` singleton has been removed; `Loader` owns its
+persistent local OVS and remote SB clients and closes them cleanly in
+`Loader.Close()`. `internal/state` is decomposed into focused files
+(`model.go`, `sb.go`, `ovs.go`, `loader.go`, `cms.go`, `fip.go`, `replica.go`)
+and attaches the selected `CMS` metadata adapter (`internal/state/cms.go`,
+`--cms=none|openstack`, default `"none"`):
 
-- **OVN SB** (`tcp://…`): the endpoint list is auto-discovered from the local
-  OVS DB (`Open_vSwitch.external_ids:ovn-remote`) and enables HA failover:
-  the order is shuffled once per process (default
+- **OVN SB** (`unix:`, `tcp:`, or `ssl:`): the endpoint list is auto-discovered
+  from the local OVS DB (`Open_vSwitch.external_ids:ovn-remote`) and enables HA
+  failover: the order is shuffled once per process (default
   `--ovn.sb-endpoint-order=random`); an endpoint that disappears from the
   advertised lists and returns draws a fresh rank, the last good one is
-  sticky, failed endpoints cool down before being retried. Tables: `Datapath_Binding`,
+  sticky, failed endpoints cool down before being retried. When an `ssl:`
+  endpoint is used for SB or NB, TLS/mTLS uses `--ovn.ssl-ca` /
+  `--ovn.ssl-cert` / `--ovn.ssl-key` (`ORE_OVN_SSL_CA` / `ORE_OVN_SSL_CERT` /
+  `ORE_OVN_SSL_KEY`) validated fail-fast at startup (TLS 1.2+ minimum,
+  symmetric cert/key check); when no explicit TLS flags are set, paths are
+  auto-discovered from the local OVSDB `SSL` table (`ca_cert`, `certificate`,
+  `private_key`) via `Loader.ConfigureDiscoveredTLS` (re-opening clients only
+  when the discovered path tuple changes). Tables: `Datapath_Binding`,
   `Port_Binding`, `Chassis`, `Encap` (and `Logical_Flow` when `--traffic.fip` is
   enabled). `Port_Binding.mac` is included whenever `FIPEnabled` or
   `Loader.NeedPortMAC` (`(cfg.RouterPortsEnabled || cfg.VMPortsEnabled) && cfg.CMS == "none"`) is true.
@@ -60,26 +72,65 @@ through the `Loader` and attaches the selected `CMS` metadata adapter
   and `--cache.sb-select-fallback`, using periodic `select` queries under
   `--cache.sb-ttl` to join the NB `Logical_Switch_Port` router-port map).
 - **Local OVS DB** (`<rundir>/db.sock`): the `iface-id ↔ ofport` mapping
-  that ties flow ofports back to logical ports, plus the local chassis
-  identity (`external_ids:system-id`).
-- **TTL cache (default 30s) & conditional monitor**: the SB snapshot is
-  reused between scrapes (`--cache.sb-ttl`, 0 disables caching). When enabled
-  (default), an SB `monitor_cond_since` (`update3`) replica
+  that ties flow ofports back to logical ports, the local chassis identity
+  (`external_ids:system-id`), `external_ids:ovn-remote`, and local `SSL` table
+  paths (`ca_cert`, `certificate`, `private_key`).
+- **TTL cache (default 30s), conditional monitor & parsed-row cache**: the SB
+  snapshot is reused between scrapes (`--cache.sb-ttl`, 0 disables caching).
+  When enabled (default), an SB `monitor_cond_since` (`update3`) replica
   (`--cache.sb-monitor`, falling back to `monitor_cond` — and to RFC 7047 v1
   `monitor` only when no server-side `where` filters are active, as
   `NoV1Fallback` blocks v1 fallback for `--traffic.fip` and VIF omission) keeps
   the SB state continuously up to date and resumes across
-  disconnects via `last_txn_id` delta. With `--cache.sb-select-fallback=false`
-  (default), the replica starts directly on cold start, serves the last cached
-  snapshot during temporary reconnects, and rotates across HA endpoints inside
-  the monitor without firing parallel `select` queries. The OVS DB part is
-  re-read on every scrape and merged into a private copy of the snapshot
-  (`Clone()` + `MergeOVS`, preserving the `CMS` adapter), so readers always see
-  a consistent, immutable view.
+  disconnects via `last_txn_id` delta. `sbReplica` caches immutable parsed
+  records per UUID (`parsedDPs`, `parsedPorts`, `parsedChassis`,
+  `parsedEncaps`, `parsedLFs`) during `applyCond` so `Snapshot()` only links
+  and indexes pre-parsed structs without mutating cached rows — when a port's
+  `DPKey` differs due to out-of-order `Datapath_Binding` arrival or a
+  `tunnel_key` change, `buildStateFromParsed` shallow-copies `*Port` before
+  assigning `DPKey`. With `--cache.sb-select-fallback=false` (default), the
+  replica starts directly on cold start, serves the last cached snapshot during
+  temporary reconnects, and rotates across HA endpoints inside the monitor
+  without firing parallel `select` queries. The OVS DB part is re-read on every
+  scrape via a `Loader`-owned persistent client and merged into a private copy
+  of the snapshot (`Clone()` + `MergeOVS`, preserving the `CMS` adapter), so
+  readers always see a consistent, immutable view.
 
 ## Layer 3 — metric assembly: `internal/collector`
 
-On each `/metrics` scrape the collector (phases run in parallel goroutines;
+`internal/collector` is decomposed into focused files: `exporter.go` (lifecycle,
+descriptors, `Start()`, `Ready()`, `CollectorFor()`), `scrape.go` (in-flight
+coalescing, budget-bounded parallel phases, `recordOnce` side-effect dedup),
+`emit_traffic.go` (router, VM, rollup, and FIP emission), `emit_bridge.go`
+(aggregate, table, bridge-port, and internal-interface emission), `netdev.go`
+(sysfs `genev_sys_*` reader), `fip_detector.go` (auto-detection state machine
+and backoff), `fiptables_detect.go` (live flow fingerprinting), `warn.go`
+(`warnTracker` episode-scoped warning dedup), and `tableinfo.go` (pipeline
+table reference names).
+
+HTTP serving and scrape coordination:
+- **Structured logging (`log/slog`)**: configured via `--log.level=info|debug`
+  and `--log.format=text|json` (`ORE_LOG_FORMAT`, default `text`).
+- **Non-blocking startup warmup & `/readyz`**: `Exporter.Start()` warms the SB
+  monitor replica (or initial snapshot) in a background goroutine without
+  blocking HTTP startup. `/readyz` returns `200 OK` (`ok\n`) when traffic
+  sections are disabled, when the SB monitor replica is healthy/seeded, or when
+  a snapshot is loaded; otherwise `503 Service Unavailable` (`not ready\n`).
+  Both `/healthz` and `/readyz` are reserved against `--web.metrics-path`.
+- **Bounded concurrency & in-flight scrape coalescing**: the metrics handler
+  guards requests with a bounded semaphore (`4` concurrent HTTP requests;
+  excess callers receive `503 Service Unavailable`) and registers a lightweight
+  per-request context-aware adapter (`Exporter.CollectorFor(r.Context())`,
+  replacing the legacy `PushScrapeContext` queue shim). Overlapping scrapes
+  share one in-flight `scrapeFlight` whose `doScrape` runs under a detached
+  `context.WithoutCancel` context bounded by `--scrape.budget` (default `45s`)
+  so one client disconnecting never aborts other waiters. `scrapeResult.recordOnce`
+  ensures warning transitions and `ovn_port_metrics_scrape_errors_total`
+  increments run exactly once per scrape result. Setting `--scrape.coalesce`
+  (`ORE_SCRAPE_COALESCE`, default `0`) additionally reuses a completed
+  `scrapeResult` for that TTL window across rapid scrapes.
+
+On each `/metrics` collection cycle (phases run in parallel goroutines;
 wall time is the max of the OpenFlow, OVS and OVSDB phases, bounded by
 `--scrape.budget`, default 45s):
 
@@ -137,12 +188,13 @@ details, VIP resolution and the operational caveats.
 
 A FIP in OVN is a `dnat_and_snat` rule of the NB `NAT` table, which northd
 materializes in the SB `Logical_Flow` table as a flow pair on the logical-
-router datapath: `match: ip4.dst == <FIP>` / `actions: ct_dnat(<ip>);`
-(lr_in_dnat stage) and `match: ip4.src == <internal>` / `actions:
-ct_snat(<FIP>);` (lr_out_snat stage). The exporter keeps a single FIP mode
-and needs no NB access at all — the exporter stays SB-only:
+router datapath: `match: ip4.dst == <FIP>` / `ip6.dst == <FIP>` with
+`actions: ct_dnat(<ip>);` (lr_in_dnat stage) and `match: ip4.src == <internal>` /
+`ip6.src == <internal>` with `actions: ct_snat(<FIP>);` (lr_out_snat stage). The
+exporter keeps a single FIP mode and needs no NB access at all — the exporter
+stays SB-only:
 
-- **Inventory from SB `Logical_Flow`.** Both `monitor_cond_since` and `select`
+- **Inventory from SB `Logical_Flow` (`internal/state/fip.go` & `sb.go`).** Both `monitor_cond_since` and `select`
   filter `Logical_Flow` **server-side** to only the two FIP NAT stages and
   request only `match`, `actions`, and `logical_datapath`:
   - `monitor_cond_since` uses **one** `<monitor-cond-request>` entry whose `where`
@@ -164,10 +216,12 @@ and needs no NB access at all — the exporter stays SB-only:
   rule merge into a `Logical_DP_Group` with an empty `logical_datapath` and are
   excluded (either server-side in `select` or in `isFIPCandidateLFRow`/`buildFIPs`).
   Client-side Phase 1 filters out non-FIP rows inside those
-  two stages, and a strict parser re-validates every row (anchored single-IPv4
-  actions, a single bare host address per `ip4.dst`/`ip4.src` token — LB
-  backends' multi-arg `ct_dnat`, hairpin `ct_dnat`, subnet SNAT and IPv6 are
-  skipped). Because every logical router carries default `lr_in_dnat` /
+  two stages, and a strict parser re-validates every row (statement-level single-IP
+  `ct_dnat`/`ct_snat` actions, a single bare host address per `ip4.dst`/`ip6.dst`
+  or `ip4.src`/`ip6.src` token, strict family parity between match and action,
+  RFC 5952 canonicalization via `netip.ParseAddr` — LB backends' multi-arg
+  `ct_dnat`, hairpin `ct_dnat`, subnet SNAT CIDRs, zone IDs, and IPv4-mapped IPv6
+  addresses are skipped). Because every logical router carries default `lr_in_dnat` /
   `lr_out_snat` rows even with zero FIPs configured, the pre-filter row count
   (`RawLFRows`) is exposed as `ovn_port_metrics_sb_objects{type="logical_flow"}`
   alongside `type="fip"` and logs a once-per-episode `[warn]` if 0 rows arrive
@@ -180,12 +234,16 @@ and needs no NB access at all — the exporter stays SB-only:
   is native RFC 7047 map subset matching.)
 - **Traffic from the router pipeline** (`--traffic.fip`, family
   `ovn_fip_traffic_*`). Two extra dumps: `lr_in_unsnat` for ingress —
-  flows matching `ip4.dst == FIP` with a bare `ct(...,nat)` action — and
-  `lr_out_undnat` for egress — flows matching `ip4.src ==` the internal
-  address, same bare-nat shape. The unsnat/undnat stages carry the FULL
+  flows matching `ip4.dst`/`ip6.dst == FIP` with a bare `ct(...,nat)` action — and
+  `lr_out_undnat` for egress — flows matching `ip4.src`/`ip6.src ==` the internal
+  address, same bare-nat shape. `internal/ofclient/client.go` decodes both
+  IPv4 (`OXM_OF_IPV4_SRC`/`OXM_OF_IPV4_DST`) and exact `/128` IPv6
+  (`OXM_OF_IPV6_SRC`/`OXM_OF_IPV6_DST`, rejecting masked prefixes
+  `0x80003520`/`0x80003720` and IPv4-mapped IPv6 literals) in RFC 5952 form;
+  `internal/collector/fiptables_detect.go` matches via `IPDst()`/`IPSrc()`. The unsnat/undnat stages carry the FULL
   bidirectional FIP traffic: for a `dnat_and_snat` record the reply packets
   are conntrack-rewritten at undnat and never reach the snat commit table's
-  `ip4.src ==` flows (measured live: n_packets=0 there), while unsnat sees
+  `ip4.src`/`ip6.src ==` flows (measured live: n_packets=0 there), while unsnat sees
   every inbound packet to the FIP external IP. Flows are attributed to the
   router via the metadata match, so a shared address on different routers
   never cross-counts. This is the exact north-south traffic at the
@@ -230,15 +288,15 @@ flowchart TB
         direction TB
         subgraph EXP["ovn-port-metrics-exporter :10555"]
             direction TB
-            COL["internal/collector<br/>scrape cycle"]
-            OF["internal/ofclient<br/>own OpenFlow 1.3 client<br/>OFPST_FLOW dumps"]
-            ST["internal/state (Loader + CMS)<br/>HA failover · 30s TTL cache<br/>Clone + MergeOVS snapshot"]
-            DB["internal/ovsdbclient<br/>own RFC 7047 JSON-RPC client"]
+            COL["internal/collector<br/>in-flight coalescing · TTL reuse<br/>CollectorFor(ctx) · /readyz warmup"]
+            OF["internal/ofclient<br/>own OpenFlow 1.3 client<br/>OFPST_FLOW dumps (IPv4 + IPv6)"]
+            ST["internal/state (Loader + CMS)<br/>HA failover · parsed-row cache<br/>Clone + MergeOVS snapshot"]
+            DB["internal/ovsdbclient<br/>RFC 7047 JSON-RPC (unix/tcp/ssl)<br/>TLS 1.2+ / mTLS · log/slog"]
         end
 
         subgraph OVS["Local OVS / OVN data plane"]
             MGMT["br-int.mgmt<br/>OpenFlow mgmt unix socket"]
-            OVSDB["<rundir>/db.sock<br/>local OVS DB<br/>(iface-id ↔ ofport)"]
+            OVSDB["<rundir>/db.sock<br/>local OVS DB<br/>(iface-id ↔ ofport, SSL table)"]
             T65["table 65<br/>LOG_TO_PHY"]
             T0["table 0<br/>PHY_TO_LOG"]
             OVSCH["Open_vSwitch<br/>external_ids:ovn-remote"]
@@ -246,7 +304,7 @@ flowchart TB
     end
 
     subgraph CLUSTER["OVN cluster (SB reachable from all nodes)"]
-        SBN["OVN SB ovn-sb db<br/>(tcp://… list for HA)"]
+        SBN["OVN SB ovn-sb db<br/>(tcp:/ssl: list for HA)"]
         SBN2["OVN SB standby"]
     end
 
@@ -262,7 +320,7 @@ flowchart TB
     COL -- "parallel: resolve metadata" --> ST
     ST -- "monitor_cond_since (select fallback opt-in)" --> DB
     DB -- "unix" --> OVSDB
-    DB -- "tcp, random sticky-order<br/>(HA failover + cooldown)" --> SBN
+    DB -- "tcp/ssl, random sticky-order<br/>(HA failover + cooldown)" --> SBN
     SBN -.- SBN2
     OVSCH -- "auto-discovery of<br/>SB endpoint list" --> OVSDB
     ST -- "ports, routers, addresses<br/>(Port_Binding.mac / neutron:cidrs),<br/>chassis, locality, CMS labels" --> COL
@@ -338,21 +396,28 @@ flowchart LR
     K8S -.-> COL
 ```
 
-- **`CMS` interface and factory (`NewCMS`):**
+- **Slimmed `CMS` interface, schema validation, and factory (`NewCMS`):**
   - `Name() string`
   - `DatapathDisplayName(dp *Datapath) string`
   - `ResolvePeerLRP(lsp *Port, st *State) (lrpName string, routerDP *Datapath, ok bool)`
   - `ResolvePeerLSP(lrp *Port, st *State) (*Port, bool)`
   - `PortAddresses(p *Port) []string`
-  - `RouterPortAddresses(p *Port, st *State) []string`
-  - `RouterPortNetwork(p *Port, st *State) string`
+  - `PortNetworkFallback(p *Port) string`
   - `PreferVMInfoPort(a, b *Port) int`
-  - `RouterPortInfoLabels() []string` / `RouterPortInfoValues(p *Port) []string`
-  - `VMPortInfoLabels() []string` / `VMPortInfoValues(p *Port) []string`
-  - `FIPInfoLabels() []string` / `FIPInfoValues(p *Port) []string`
-  - `FIPTrafficLabels() []string` / `FIPTrafficValues(st *State, fip FIP) []string`
-  - `NewCMS(name string) (CMS, error)` accepts `"none"` and `"openstack"` and
-    rejects unknown values at startup.
+  - `Labels() LabelSchema` (`RouterPortInfo`, `VMPortInfo`, `FIPInfo`, `FIPTraffic`)
+  - `RouterPortInfoValues(p *Port) []string`
+  - `VMPortInfoValues(p *Port) []string`
+  - `FIPInfoValues(p *Port) []string`
+  - `FIPTrafficValues(st *State, fip FIP) []string`
+  - Shared router-port traversal (`State.RouterPortAddresses` and
+    `State.RouterPortNetwork`) is hoisted into `internal/state/model.go` so
+    adapters supply only metadata extraction and fallback logic.
+  - `ValidateCMS(c CMS) error` verifies Prometheus label-name syntax, rejects
+    duplicates or collisions with base family labels, and checks nil-safe value
+    slice lengths against `Labels()`. `AlignLabelValues(vals, want)` guards
+    metric emission without allocating when lengths already match.
+  - `NewCMS(name string) (CMS, error)` accepts `"none"` and `"openstack"`, runs
+    `ValidateCMS`, and rejects unknown values at startup.
 - **State & Loader wiring:**
   - `State.CMS() CMS` returns `cmsNone{}` when the internal `cms` field is nil
     (zero-value structs never panic); `State.SetCMS(CMS)` defaults nil to
@@ -371,9 +436,10 @@ flowchart LR
     -> logical-router datapath; `ResolvePeerLSP` dereferences `chassisredirect`
     via `PeerName` then checks native `options:peer` -> logical-switch datapath;
     `PortAddresses` returns deduplicated `p.Addresses` (`Port_Binding.mac` and
-    `options:virtual-ip`); `PreferVMInfoPort` returns `0` (UUID tiebreak); all
-    four `*Labels()`/`*Values()` methods return `nil`, so CMS labels are omitted
-    from Prometheus descriptors.
+    `options:virtual-ip`); `PortNetworkFallback` returns `""`;
+    `PreferVMInfoPort` returns `0` (UUID tiebreak); `Labels()` and all four
+    `*Values()` methods return empty/`nil`, so CMS labels are omitted from
+    Prometheus descriptors.
 - **`openstack` adapter (Neutron / Nova / Octavia):**
   - Evaluates OpenStack attribution first (`dp.Name2` fallback `dp.Name`,
     `lrp-<uuid>` join resolution + `neutron:device_id` LR match, `neutron:cidrs`
@@ -382,3 +448,16 @@ flowchart LR
     `project_id`, `device_id`, `fip` on `ovn_vm_port_info`; `project_id`,
     `port_name`, `entry_kind` (`lb` / `vm` / `""`), `device_id` on `ovn_fip_info`;
     and `project_id` on `ovn_fip_traffic_*`.
+
+## Dashboard & Recording Rules Parity Verification
+
+`internal/collector/dashboard_parity_test.go` verifies shipped assets against
+the live `Exporter.Describe` output for both `--cms=openstack` and `--cms=none`:
+- checks every PromQL expression across `dashboards/*.json` and
+  `recording-rules/ovn-port-metrics.rules.yaml` for balanced delimiters, valid
+  metric names, and valid selector/grouping/join labels (including `by`,
+  `without`, `on`, `ignoring`, `group_left`, `group_right`, and `label_replace` /
+  `label_join` destination labels);
+- performs strict structural YAML validation on
+  `recording-rules/ovn-port-metrics.rules.yaml` (top-level `groups:`, even
+  indentation, non-empty group names, `rules:` ordering, and `expr:` parsing).
