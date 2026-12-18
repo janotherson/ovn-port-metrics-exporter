@@ -11,10 +11,10 @@ unifying the Prometheus metric/label schema.
 | `--cms` | `ORE_CMS` | _(none)_ | `"none"` | Allowed values: `"none"` \| `"openstack"`. Unknown value fails startup. Also added to `cmd/loaddebug` (default `"none"`). No `"auto"` mode and no cross-CMS fallback chains. |
 | `--traffic.chassis-rollup` | `ORE_TRAFFIC_CHASSIS_ROLLUP` | `true` | `false` | Opt-in in favor of `recording-rules/`. Gates `ovn_router_traffic_*` and `ovn_network_traffic_*`. |
 
-`Loader.NeedPortMAC` is set to `cfg.VMPortsEnabled && cfg.CMS == "none"` so
+`Loader.NeedPortMAC` is set to `(cfg.RouterPortsEnabled || cfg.VMPortsEnabled) && cfg.CMS == "none"` so
 `sbTablesWithOpts` and `sbMonitorRequests` include the `"mac"` column on
-`Port_Binding` whenever `fipEnabled || needPortMAC` (enabling native OVN VM
-`addresses` without Neutron).
+`Port_Binding` whenever `fipEnabled || needPortMAC` (enabling native OVN router
+and VM `addresses` without Neutron).
 
 ## 2. CMS Adapter Interface (`internal/state/cms.go`)
 
@@ -83,7 +83,7 @@ func NewCMS(name string) (CMS, error) // accepts "none" and "openstack"
 | `v0.5.x` | `v0.6.0` | Labels in `v0.6.0` | Notes |
 |---|---|---|---|
 | `ovn_port_metrics_up{chassis, kind}` | `ovn_port_metrics_up` | `{chassis, section}` | `section`: `router`, `vm`, `fip` (`fip-router` -> `fip`). |
-| `ovn_port_metrics_series_emitted{chassis, kind}` | `ovn_port_metrics_series_emitted` | `{chassis, section}` | `section`: `router`, `vm`, `fip`, `bridge_port` (`interface` -> `bridge_port`), `internal`, `netdev`. |
+| `ovn_port_metrics_series_emitted{chassis, kind}` | `ovn_port_metrics_series_emitted` | `{chassis, section}` | `section`: `router`, `vm`, `fip`, `bridge_port` (`interface` -> `bridge_port`), `internal` (includes netdev), `table`. |
 | `ovn_port_metrics_flows{chassis, table}` | `ovn_port_metrics_dumped_flows` | `{chassis, table}` | Disambiguates dumped flows from `ovn_bridge_table_flows`. |
 | `ovn_port_metrics_cache_hits_total{chassis, cache="sb"}` | `ovn_port_metrics_sb_cache_hits_total` | `{chassis}` | Drops constant `cache="sb"` label. |
 | `ovn_port_metrics_cache_misses_total{chassis, cache="sb"}` | `ovn_port_metrics_sb_cache_misses_total` | `{chassis}` | Drops constant `cache="sb"` label. |

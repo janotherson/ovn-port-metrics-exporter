@@ -164,7 +164,7 @@ func New(cfg *config.Config, logger *log.Logger) *Exporter {
 	loader.EndpointOrder = cfg.SBEndpointOrder
 	loader.FIPEnabled = cfg.FIPEnabled
 	loader.OmitVIFs = !cfg.VMPortsEnabled && !cfg.FIPEnabled && !cfg.OfPortStatsEnabled
-	loader.NeedPortMAC = cfg.VMPortsEnabled && cms.Name() == "none"
+	loader.NeedPortMAC = (cfg.RouterPortsEnabled || cfg.VMPortsEnabled) && cms.Name() == "none"
 	if cfg.CacheSBMonitor && cfg.OvnNB != "" {
 		// The monitor fast path (and the replica itself) is skipped when NB
 		// endpoints are configured — the NB router-port map is only built by

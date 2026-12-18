@@ -44,7 +44,7 @@ within ~0.2%; the residual is L2 framing overhead).
 - `Port_Binding:peer` is gone in OVN 26.03; the peer lives in
   `options:peer`. Under `--cms=none` (default), addresses come from native
   `Port_Binding.mac` and `options:virtual-ip` (`Loader.NeedPortMAC` includes
-  `Port_Binding.mac` automatically when `--vm-ports.enabled=true`). Under
+  `Port_Binding.mac` automatically when `--router-ports.enabled=true` or `--vm-ports.enabled=true`). Under
   `--cms=openstack`, Neutron mirrors NB `Logical_Router_Port.networks` into
   `neutron:cidrs` on the switch-side patch binding (checked first, falling
   back to `Port_Binding.mac` / `options:virtual-ip`).

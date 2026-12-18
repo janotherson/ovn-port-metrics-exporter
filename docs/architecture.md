@@ -47,7 +47,7 @@ through the `Loader` and attaches the selected `CMS` metadata adapter
   sticky, failed endpoints cool down before being retried. Tables: `Datapath_Binding`,
   `Port_Binding`, `Chassis`, `Encap` (and `Logical_Flow` when `--traffic.fip` is
   enabled). `Port_Binding.mac` is included whenever `FIPEnabled` or
-  `Loader.NeedPortMAC` (`cfg.VMPortsEnabled && cfg.CMS == "none"`) is true.
+  `Loader.NeedPortMAC` (`(cfg.RouterPortsEnabled || cfg.VMPortsEnabled) && cfg.CMS == "none"`) is true.
   Through the active `CMS` adapter, this yields logical port names, datapath
   display names, peer LRP/LSP resolution, port/LRP addresses
   (`Port_Binding.mac` / `options:virtual-ip` under `none`, or `neutron:cidrs`
@@ -359,10 +359,10 @@ flowchart LR
     `cmsNone{}`; `State.Clone()` preserves `cms` via shallow struct copy.
   - `State.DisplayName(dp *Datapath)` and `State.PortAddresses(p *Port)`
     delegate directly to `s.CMS()`.
-  - `Loader.CMS` and `Loader.NeedPortMAC` (`cfg.VMPortsEnabled && cfg.CMS == "none"`)
+  - `Loader.CMS` and `Loader.NeedPortMAC` (`(cfg.RouterPortsEnabled || cfg.VMPortsEnabled) && cfg.CMS == "none"`)
     propagate to `sbReplica` and `buildSBState` / `loadSBWithOpts`, ensuring
     `Port_Binding.mac` is included whenever `fipEnabled || needPortMAC` so native
-    OVN VM `addresses` work without Neutron.
+    OVN router and VM `addresses` work without Neutron.
 - **`none` adapter (default — strictly native OVN):**
   - Zero references to `neutron:*`, `lrp-<uuid>`, `external_ids:name2`,
     `octavia*`, or `compute:*`.

@@ -30,11 +30,11 @@ type Config struct {
 	VMPortsEnabled     bool
 
 	// TrafficChassisRollup gates the per-chassis network and router traffic
-	// rollup families (ovn_network_traffic_*, ovn_traffic_*{kind="router"}).
-	// The kind=vm chassis totals stay emitted in both modes.
+	// rollup families (ovn_network_traffic_*, ovn_router_traffic_*).
+	// ovn_chassis_vm_traffic_* stays emitted whenever VMPortsEnabled is true.
 	TrafficChassisRollup bool
 
-	// FIPEnabled gates the per-FIP families (ovn_fip_router_traffic_* and
+	// FIPEnabled gates the per-FIP families (ovn_fip_traffic_* and
 	// ovn_fip_info): per-FIP counters read from the router-pipeline
 	// OpenFlow tables (lr_in_unsnat / lr_out_undnat — auto-detected), i.e.
 	// the exact north-south traffic at the router termination point
@@ -112,7 +112,7 @@ func Parse(argv []string) (*Config, error) {
 	fs.StringVar(&c.OvnNB, "ovn.nb-endpoint", envOr("ORE_OVN_NB", ""),
 		"OVN NB DB endpoint(s), comma-separated list allowed for HA "+
 			"(unix:<path> or tcp:<host>:<port>); empty = disabled, "+
-			"SB-only resolution via neutron naming convention is used; "+
+			"SB-only resolution via the active --cms adapter is used; "+
 			"note: setting NB endpoints disables --cache.sb-monitor and uses periodic select queries (--cache.sb-ttl)")
 	fs.StringVar(&c.SBEndpointOrder, "ovn.sb-endpoint-order",
 		envOr("ORE_OVN_SB_ENDPOINT_ORDER", "random"),
@@ -142,8 +142,8 @@ func Parse(argv []string) (*Config, error) {
 	fs.BoolVar(&c.FIPEnabled, "traffic.fip",
 		envBool("ORE_TRAFFIC_FIP", false),
 		"emit exact per-FIP counters from the router pipeline "+
-			"(ovn_fip_router_traffic_{packets,bytes}_total"+
-			"{chassis,project,router,fip,direction}): OpenFlow flows in the "+
+			"(ovn_fip_traffic_{packets,bytes}_total"+
+			"{chassis,router,fip,direction[,project_id]}): OpenFlow flows in the "+
 			"lr_in_unsnat / lr_out_undnat tables (auto-detected) match the FIP "+
 			"(ingress, ip4.dst) and the internal IP (egress, ip4.src) directly, so "+
 			"the value is the "+
@@ -156,8 +156,8 @@ func Parse(argv []string) (*Config, error) {
 			"is realized; the table numbers default to auto-detection from the "+
 			"switch's live flows (correct on every OVN version, mixed upgrades "+
 			"included) and can be pinned with --of.table.fip-dnat / "+
-			"--of.table.fip-snat. Labels project/port_name/entry_kind are "+
-			"EMPTY on non-OpenStack OVN landscapes")
+			"--of.table.fip-snat. OpenStack labels (project_id/port_name/entry_kind/device_id) "+
+			"are emitted only with --cms=openstack (omitted under --cms=none)")
 	fs.BoolVar(&c.TrafficChassisRollup, "traffic.chassis-rollup",
 		envBool("ORE_TRAFFIC_CHASSIS_ROLLUP", false),
 		"emit the per-chassis network and router traffic rollup families "+
@@ -193,7 +193,7 @@ func Parse(argv []string) (*Config, error) {
 		"OpenFlow table number for OFTABLE_LOG_TO_PHY (must differ from "+
 			"--of.table.phy-to-log and explicit --of.table.fip-* overrides; "+
 			"with --traffic.fip on, auto-detection rejects a FIP pair colliding "+
-			"with 65/0 and keeps the fip-router section degraded)")
+			"with 65/0 and keeps the fip section degraded)")
 	fs.IntVar(&phyToLog, "of.table.phy-to-log",
 		envInt("ORE_OF_TABLE_PHY_TO_LOG", 0),
 		"OpenFlow table number for OFTABLE_PHY_TO_LOG")

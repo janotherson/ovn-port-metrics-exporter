@@ -654,7 +654,7 @@ func loadSBWithOpts(ctx context.Context, cli *ovsdbclient.Client, sbEndpoints, n
 	// inventory lives entirely in the SB Logical_Flow table (see fip.go)
 	// and is built above — the NB is never required for per-FIP metrics.
 	// With no NB endpoint configured the router-port map stays empty and
-	// the SB-only resolution paths (neutron naming convention) take over.
+	// the SB-only resolution paths of the active CMS adapter take over.
 	if len(nbEndpoints) > 0 {
 		_, nbRes, err := tryEndpoints(ctx, nbEndpoints, func(ep string) (map[string][]ovsdbclient.Row, error) {
 			return ovsdbclient.SelectMultiContext(ctx, ep, "OVN_Northbound", map[string]map[string]any{
@@ -746,7 +746,7 @@ func (s *State) LoadOVS(ctx context.Context, bridge, ovsRundir string) error {
 		if id := ext["iface-id"]; id == "" && name != "" {
 			// Non-VIF interface: tunnel vport, patch pair, internal bridge
 			// device or physical NIC. VIF taps are covered by the logical
-			// ovn_interface_* metrics (OFPST_PORT) instead. Not scoped to
+			// ovn_bridge_port_* metrics (OFPST_PORT) instead. Not scoped to
 			// the bridge: names are globally unique and the internal
 			// section covers all local bridges (br-ex, tunnels, NICs).
 			internal = append(internal, InternalIface{

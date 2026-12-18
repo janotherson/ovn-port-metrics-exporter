@@ -289,7 +289,7 @@ Self metrics (`ovn_port_metrics_*`, gauges reflect the last scrape cycle):
   `netdev`, plus the `--traffic.fip` table dumps when enabled)
 - `ovn_port_metrics_dumped_flows{chassis,table}` — flows fetched in the last OF dump
 - `ovn_port_metrics_sb_objects{chassis,type}` — OVN SB objects loaded in the last cycle (`datapath`, `port`, plus `logical_flow` (pre-filter rows from SB) and `fip` when `--traffic.fip` is enabled; warns once per episode if `logical_flow` drops to 0 while logical routers exist)
-- `ovn_port_metrics_series_emitted{chassis,section}` — series count per section (`router`, `vm`, `fip`, `bridge_port`, `internal`, `netdev`)
+- `ovn_port_metrics_series_emitted{chassis,section}` — series count per section (`router`, `vm`, `fip`, `bridge_port`, `internal` (includes netdev), `table`)
 - `ovn_port_metrics_sb_cache_hits_total{chassis}` / `ovn_port_metrics_sb_cache_misses_total{chassis}` — SB cache
   effectiveness (`--cache.sb-ttl`, default 30s; 0 = load SB on every scrape).
   On refresh errors the previous snapshot is served, so a flaky SB does not
@@ -313,8 +313,8 @@ Self metrics (`ovn_port_metrics_*`, gauges reflect the last scrape cycle):
   fails over across HA endpoints inside the monitor; set
   `--cache.sb-select-fallback=true` to restore full-SELECT fallback during
   monitor outages. `Port_Binding` includes the `mac` column whenever
-  `--traffic.fip=true` or (`--vm-ports.enabled=true` and `--cms=none`, via
-  `Loader.NeedPortMAC`) and omits it otherwise; when `--vm-ports.enabled=false`,
+  `--traffic.fip=true` or ((`--router-ports.enabled=true` or `--vm-ports.enabled=true`)
+  and `--cms=none`, via `Loader.NeedPortMAC`) and omits it otherwise; when `--vm-ports.enabled=false`,
   `--traffic.fip=false`, and `--of.port-stats.enabled=false`, `Port_Binding`
   also filters out VM VIF rows server-side (`type != ""`).
 

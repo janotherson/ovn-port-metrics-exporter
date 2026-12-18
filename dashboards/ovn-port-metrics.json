@@ -1351,8 +1351,6 @@
                   "Value": true,
                   "__name__": true,
                   "chassis": true,
-                  "device_id": true,
-                  "fip": true,
                   "instance": true,
                   "job": true
                 },
@@ -1392,7 +1390,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "Traffic per VM port, tx up / rx down (from the port). Requires --vm-ports.enabled (default false). port = neutron port id (SB Port_Binding logical_port); ip = port IP from neutron:cidrs; owner = neutron:device_id \u2014 UUID of the port owner (VM instance for compute:nova ports, empty for ownerless/infra ports). Map owner -> instance via nova or `openstack port show <port>`.",
+          "description": "Traffic per VM port, tx up / rx down (from the port). Requires --vm-ports.enabled (default false). port = SB Port_Binding logical_port; ip = port IP (Port_Binding.mac under --cms=none, or neutron:cidrs under --cms=openstack); owner = neutron:device_id (emitted only with --cms=openstack).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1502,7 +1500,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "Traffic per VM port, tx up / rx down (from the port). Requires --vm-ports.enabled (default false). port = neutron port id (SB Port_Binding logical_port); ip = port IP from neutron:cidrs; owner = neutron:device_id \u2014 UUID of the port owner (VM instance for compute:nova ports, empty for ownerless/infra ports). Map owner -> instance via nova or `openstack port show <port>`.",
+          "description": "Traffic per VM port, tx up / rx down (from the port). Requires --vm-ports.enabled (default false). port = SB Port_Binding logical_port; ip = port IP (Port_Binding.mac under --cms=none, or neutron:cidrs under --cms=openstack); owner = neutron:device_id (emitted only with --cms=openstack).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -3119,7 +3117,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "How many series the exporter produced per scrape by section (router/vm/fip/bridge_port/internal/netdev). The cardinality guard: watch for growth after tenant spikes or config changes (vm ports enabled, FIP enabled, new networks).",
+          "description": "How many series the exporter produced per scrape by section (router/vm/fip/bridge_port/internal/table). The cardinality guard: watch for growth after tenant spikes or config changes (vm ports enabled, FIP enabled, new networks).",
           "fieldConfig": {
             "defaults": {
               "custom": {

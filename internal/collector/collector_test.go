@@ -1617,18 +1617,20 @@ func TestExporterCloseIdempotent(t *testing.T) {
 func TestCMSNoneVsOpenStackEmissionAndWiring(t *testing.T) {
 	// Verify NeedPortMAC wiring in collector.New.
 	for _, tc := range []struct {
-		name      string
-		cms       string
-		vmEnabled bool
-		wantMAC   bool
+		name          string
+		cms           string
+		routerEnabled bool
+		vmEnabled     bool
+		wantMAC       bool
 	}{
-		{"none_vm_on", "none", true, true},
-		{"empty_vm_on", "", true, true},
-		{"openstack_vm_on", "openstack", true, false},
-		{"none_vm_off", "none", false, false},
+		{"none_router_on", "none", true, false, true},
+		{"none_vm_on", "none", false, true, true},
+		{"empty_vm_on", "", false, true, true},
+		{"openstack_both_on", "openstack", true, true, false},
+		{"none_both_off", "none", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := New(&config.Config{CMS: tc.cms, VMPortsEnabled: tc.vmEnabled}, log.New(io.Discard, "", 0))
+			e := New(&config.Config{CMS: tc.cms, RouterPortsEnabled: tc.routerEnabled, VMPortsEnabled: tc.vmEnabled}, log.New(io.Discard, "", 0))
 			defer e.Close()
 			if e.loader.NeedPortMAC != tc.wantMAC {
 				t.Fatalf("NeedPortMAC = %v, want %v", e.loader.NeedPortMAC, tc.wantMAC)

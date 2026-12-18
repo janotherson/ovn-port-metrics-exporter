@@ -21,7 +21,7 @@
 - **Native OVN deployments (`--cms=none`, default)**:
   - OpenStack labels are **absent** from metric descriptors (not emitted as `""`), eliminating wasted label slots on non-OpenStack clusters.
   - All `neutron:*`, `lrp-<uuid>`, `external_ids:name2`, `octavia*`, and `compute:*` heuristics are disabled; resolution uses strictly native OVN fields (`options:peer`, `Datapath_Binding.external_ids:name`, `Port_Binding.mac`, `options:virtual-ip`, or optional `--ovn.nb-endpoint`).
-  - When `--vm-ports.enabled=true` and `--cms=none`, `Loader.NeedPortMAC` automatically requests `Port_Binding.mac` from OVN Southbound (even with `--traffic.fip=false`) so `ovn_vm_port_info{addresses=...}` is populated natively without Neutron.
+  - When (`--router-ports.enabled=true` or `--vm-ports.enabled=true`) and `--cms=none`, `Loader.NeedPortMAC` automatically requests `Port_Binding.mac` from OVN Southbound (even with `--traffic.fip=false`) so `ovn_router_port_info{addresses=...}` and `ovn_vm_port_info{addresses=...}` are populated natively without Neutron.
 
 ---
 
@@ -32,7 +32,7 @@ All per-port (`ovn_port_traffic_*`), network rollup (`ovn_network_traffic_*`), b
 | `v0.5.x` metric | `v0.6.0` metric | Exact `v0.6.0` label set | Notes |
 |---|---|---|---|
 | `ovn_port_metrics_up{chassis, kind}` | `ovn_port_metrics_up` | `{chassis, section}` | `section`: `router`, `vm`, `fip` (`fip-router` -> `fip`). |
-| `ovn_port_metrics_series_emitted{chassis, kind}` | `ovn_port_metrics_series_emitted` | `{chassis, section}` | `section`: `router`, `vm`, `fip`, `bridge_port` (`interface` -> `bridge_port`), `internal`, `netdev`. |
+| `ovn_port_metrics_series_emitted{chassis, kind}` | `ovn_port_metrics_series_emitted` | `{chassis, section}` | `section`: `router`, `vm`, `fip`, `bridge_port` (`interface` -> `bridge_port`), `internal` (includes netdev), `table`. |
 | `ovn_port_metrics_flows{chassis, table}` | `ovn_port_metrics_dumped_flows` | `{chassis, table}` | Disambiguates OpenFlow dumped flow count from `ovn_bridge_table_flows`. |
 | `ovn_port_metrics_cache_hits_total{chassis, cache="sb"}` | `ovn_port_metrics_sb_cache_hits_total` | `{chassis}` | Drops constant `cache="sb"` label. |
 | `ovn_port_metrics_cache_misses_total{chassis, cache="sb"}` | `ovn_port_metrics_sb_cache_misses_total` | `{chassis}` | Drops constant `cache="sb"` label. |
