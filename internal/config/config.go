@@ -18,12 +18,16 @@ type Config struct {
 	WebListen   string
 	MetricsPath string
 	OvsRundir   string
-	OvnSB       string // OVSDB endpoint for OVN SB: unix:<path> or tcp:<host>:<port>
-	OvnNB       string // OVSDB endpoint for OVN NB: unix:<path> or tcp:<host>:<port>
+	OvnSB       string // OVSDB endpoint for OVN SB: unix:<path>, tcp:<host>:<port>, or ssl:<host>:<port>
+	OvnNB       string // OVSDB endpoint for OVN NB: unix:<path>, tcp:<host>:<port>, or ssl:<host>:<port>
+	OvnSSLCA    string // CA certificate PEM path for OVSDB ssl: endpoints (empty = system roots)
+	OvnSSLCert  string // client certificate PEM path for OVSDB ssl: mTLS endpoints
+	OvnSSLKey   string // client private key PEM path for OVSDB ssl: mTLS endpoints
 	Bridge      string
 	Chassis     string // override; empty = Open_vSwitch external_ids:system-id
 	CMS         string // CMS adapter profile: "none" (default) or "openstack"
 	LogLevel    string
+	LogFormat   string // structured log output format: "text" (default) or "json"
 
 	// Section toggles.
 	RouterPortsEnabled bool
@@ -88,6 +92,12 @@ type Config struct {
 	// one does not pay for the wait. 0 disables the budget.
 	ScrapeBudget time.Duration
 
+	// ScrapeCoalesce caches a completed scrape response for this duration so
+	// multiple Prometheus instances scraping within the window share one
+	// collection cycle. 0 disables TTL coalescing (in-flight sharing is
+	// always active).
+	ScrapeCoalesce time.Duration
+
 	// ShowVersion prints the build version and exits cleanly.
 	ShowVersion bool
 }
@@ -105,15 +115,21 @@ func Parse(argv []string) (*Config, error) {
 		"OVS runtime directory (db.sock, <bridge>.mgmt)")
 	fs.StringVar(&c.OvnSB, "ovn.sb-endpoint", envOr("ORE_OVN_SB", ""),
 		"OVN SB DB endpoint(s), comma-separated list allowed for HA "+
-			"(unix:<path> or tcp:<host>:<port>); empty = auto-discover from "+
+			"(unix:<path>, tcp:<host>:<port>, or ssl:<host>:<port>); empty = auto-discover from "+
 			"OVS Open_vSwitch external_ids:ovn-remote. With multiple endpoints "+
 			"the initial choice is randomized per exporter (see "+
 			"--ovn.sb-endpoint-order) so a fleet spreads across the servers")
 	fs.StringVar(&c.OvnNB, "ovn.nb-endpoint", envOr("ORE_OVN_NB", ""),
 		"OVN NB DB endpoint(s), comma-separated list allowed for HA "+
-			"(unix:<path> or tcp:<host>:<port>); empty = disabled, "+
+			"(unix:<path>, tcp:<host>:<port>, or ssl:<host>:<port>); empty = disabled, "+
 			"SB-only resolution via the active --cms adapter is used; "+
 			"note: setting NB endpoints disables --cache.sb-monitor and uses periodic select queries (--cache.sb-ttl)")
+	fs.StringVar(&c.OvnSSLCA, "ovn.ssl-ca", envOr("ORE_OVN_SSL_CA", ""),
+		"path to CA certificate PEM file used to verify OVSDB ssl: endpoints (empty = system roots)")
+	fs.StringVar(&c.OvnSSLCert, "ovn.ssl-cert", envOr("ORE_OVN_SSL_CERT", ""),
+		"path to client certificate PEM file for OVSDB ssl: mTLS endpoints (must be set with --ovn.ssl-key)")
+	fs.StringVar(&c.OvnSSLKey, "ovn.ssl-key", envOr("ORE_OVN_SSL_KEY", ""),
+		"path to client private key PEM file for OVSDB ssl: mTLS endpoints (must be set with --ovn.ssl-cert)")
 	fs.StringVar(&c.SBEndpointOrder, "ovn.sb-endpoint-order",
 		envOr("ORE_OVN_SB_ENDPOINT_ORDER", "random"),
 		"candidate order for multi-endpoint OVN SB/NB HA lists: \"random\" "+
@@ -130,8 +146,10 @@ func Parse(argv []string) (*Config, error) {
 	fs.StringVar(&c.CMS, "cms", envOr("ORE_CMS", "none"),
 		"CMS metadata adapter profile: \"none\" (default, native OVN only) or \"openstack\" (Neutron/Nova/Octavia)")
 	fs.StringVar(&c.LogLevel, "log.level", envOr("ORE_LOG_LEVEL", "info"),
-		"log level (debug enables per-scrape verbose logging; info is the "+
+		"structured log level (debug enables per-scrape verbose logging; info is the "+
 			"only other level - warn/error conditions are always logged)")
+	fs.StringVar(&c.LogFormat, "log.format", envOr("ORE_LOG_FORMAT", "text"),
+		"structured log output format: \"text\" (default) or \"json\"")
 
 	fs.BoolVar(&c.RouterPortsEnabled, "router-ports.enabled",
 		envBool("ORE_ROUTER_PORTS_ENABLED", true),
@@ -225,6 +243,9 @@ func Parse(argv []string) (*Config, error) {
 	scrapeBudget := fs.Duration("scrape.budget",
 		envDuration("ORE_SCRAPE_BUDGET", 45*time.Second),
 		"wall-time budget for one scrape cycle: phases that outlive it record their error and the scrape emits partial results; starts when the scrape starts (after queueing), not when the HTTP request arrived; 0 disables the budget")
+	scrapeCoalesce := fs.Duration("scrape.coalesce",
+		envDuration("ORE_SCRAPE_COALESCE", 0),
+		"TTL for reusing a completed scrape result across concurrent or rapid scrapes (e.g. 5s); 0 disables TTL coalescing (in-flight sharing is always active)")
 	fs.BoolVar(&c.ShowVersion, "version", false, "print exporter version and exit")
 
 	if err := fs.Parse(argv); err != nil {
@@ -240,6 +261,7 @@ func Parse(argv []string) (*Config, error) {
 	c.CacheSBMonitor = *sbMonitor
 	c.CacheSBSelectFallback = *sbSelectFallback
 	c.ScrapeBudget = *scrapeBudget
+	c.ScrapeCoalesce = *scrapeCoalesce
 	// Negative values would silently disable the features (consumers gate
 	// on > 0) — indistinguishable from a typo. 0 stays the documented
 	// "disabled" value.
@@ -248,6 +270,12 @@ func Parse(argv []string) (*Config, error) {
 	}
 	if *scrapeBudget < 0 {
 		return nil, fmt.Errorf("invalid --scrape.budget: %s (0 disables the budget)", *scrapeBudget)
+	}
+	if *scrapeCoalesce < 0 {
+		return nil, fmt.Errorf("invalid --scrape.coalesce: %s (0 disables TTL coalescing)", *scrapeCoalesce)
+	}
+	if (c.OvnSSLCert == "") != (c.OvnSSLKey == "") {
+		return nil, fmt.Errorf("--ovn.ssl-cert and --ovn.ssl-key must be set together")
 	}
 	if logToPhy < 0 || logToPhy > 254 {
 		return nil, fmt.Errorf("invalid --of.table.log-to-phy: %d", logToPhy)
@@ -295,8 +323,11 @@ func Parse(argv []string) (*Config, error) {
 		strings.IndexFunc(c.MetricsPath, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return nil, fmt.Errorf("invalid --web.metrics-path %q: must start with / and not contain //, {}, whitespace, or control characters", c.MetricsPath)
 	}
-	if c.MetricsPath == "/healthz" {
+	switch c.MetricsPath {
+	case "/healthz":
 		return nil, fmt.Errorf("invalid --web.metrics-path %q: /healthz is reserved for the health check endpoint", c.MetricsPath)
+	case "/readyz":
+		return nil, fmt.Errorf("invalid --web.metrics-path %q: /readyz is reserved for the readiness check endpoint", c.MetricsPath)
 	}
 	switch c.CMS {
 	case "none", "openstack":
@@ -308,6 +339,12 @@ func Parse(argv []string) (*Config, error) {
 	case "info", "debug":
 	default:
 		return nil, fmt.Errorf("invalid --log.level %q: must be \"info\" or \"debug\"", c.LogLevel)
+	}
+	c.LogFormat = strings.ToLower(strings.TrimSpace(c.LogFormat))
+	switch c.LogFormat {
+	case "text", "json":
+	default:
+		return nil, fmt.Errorf("invalid --log.format %q: must be \"text\" or \"json\"", c.LogFormat)
 	}
 	switch c.SBEndpointOrder {
 	case "random", "advertised":

@@ -350,9 +350,14 @@ func TestParseValidationHardening(t *testing.T) {
 	}
 
 	// MetricsPath validation.
-	for _, bad := range []string{"metrics", "//metrics", "/metrics path", "/metrics\t", "/metrics\n", "/metrics\x7f", "/healthz", "/{bad", "/{x}/{x}"} {
+	for _, bad := range []string{"metrics", "//metrics", "/metrics path", "/metrics\t", "/metrics\n", "/metrics\x7f", "/healthz", "/readyz", "/{bad", "/{x}/{x}"} {
 		if _, err := Parse([]string{"--web.metrics-path=" + bad}); err == nil {
 			t.Fatalf("Parse(--web.metrics-path=%q): expected error, got nil", bad)
+		}
+	}
+	for _, reserved := range []string{"/healthz", "/readyz"} {
+		if _, err := Parse([]string{"--web.metrics-path=" + reserved}); err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("Parse(--web.metrics-path=%q): err = %v, want error mentioning reserved endpoint", reserved, err)
 		}
 	}
 	if c, err := Parse([]string{"--version"}); err != nil || !c.ShowVersion {
@@ -483,5 +488,171 @@ func TestParseCacheSBSelectFallback(t *testing.T) {
 	}
 	if c.CacheSBSelectFallback {
 		t.Fatal("CacheSBSelectFallback = true, want flag=false override")
+	}
+}
+
+func TestParseV060NewFlagsDefaultsAndEnv(t *testing.T) {
+	for _, k := range []string{
+		"ORE_OVN_SSL_CA",
+		"ORE_OVN_SSL_CERT",
+		"ORE_OVN_SSL_KEY",
+		"ORE_LOG_FORMAT",
+		"ORE_SCRAPE_COALESCE",
+	} {
+		t.Setenv(k, "")
+	}
+
+	c, err := Parse([]string{})
+	if err != nil {
+		t.Fatalf("Parse default: %v", err)
+	}
+	if c.OvnSSLCA != "" || c.OvnSSLCert != "" || c.OvnSSLKey != "" {
+		t.Fatalf("default SSL fields = (%q, %q, %q), want all empty", c.OvnSSLCA, c.OvnSSLCert, c.OvnSSLKey)
+	}
+	if c.LogFormat != "text" {
+		t.Fatalf("default LogFormat = %q, want %q", c.LogFormat, "text")
+	}
+	if c.ScrapeCoalesce != 0 {
+		t.Fatalf("default ScrapeCoalesce = %v, want 0", c.ScrapeCoalesce)
+	}
+
+	// Env fallbacks.
+	t.Setenv("ORE_OVN_SSL_CA", "/etc/ovn/ca.pem")
+	t.Setenv("ORE_OVN_SSL_CERT", "/etc/ovn/client.pem")
+	t.Setenv("ORE_OVN_SSL_KEY", "/etc/ovn/client.key")
+	t.Setenv("ORE_LOG_FORMAT", "JSON")
+	t.Setenv("ORE_SCRAPE_COALESCE", "5s")
+
+	c, err = Parse([]string{})
+	if err != nil {
+		t.Fatalf("Parse with env: %v", err)
+	}
+	if c.OvnSSLCA != "/etc/ovn/ca.pem" || c.OvnSSLCert != "/etc/ovn/client.pem" || c.OvnSSLKey != "/etc/ovn/client.key" {
+		t.Fatalf("env SSL fields = (%q, %q, %q), want /etc/ovn/{ca.pem,client.pem,client.key}", c.OvnSSLCA, c.OvnSSLCert, c.OvnSSLKey)
+	}
+	if c.LogFormat != "json" {
+		t.Fatalf("env LogFormat = %q, want %q", c.LogFormat, "json")
+	}
+	if c.ScrapeCoalesce != 5*time.Second {
+		t.Fatalf("env ScrapeCoalesce = %v, want 5s", c.ScrapeCoalesce)
+	}
+
+	// Explicit CLI flags override env values.
+	c, err = Parse([]string{
+		"--ovn.ssl-ca=/alt/ca.pem",
+		"--ovn.ssl-cert=/alt/cert.pem",
+		"--ovn.ssl-key=/alt/key.pem",
+		"--log.format= text ",
+		"--scrape.coalesce=0",
+	})
+	if err != nil {
+		t.Fatalf("Parse with flag overrides: %v", err)
+	}
+	if c.OvnSSLCA != "/alt/ca.pem" || c.OvnSSLCert != "/alt/cert.pem" || c.OvnSSLKey != "/alt/key.pem" {
+		t.Fatalf("flag SSL fields = (%q, %q, %q), want /alt/{ca.pem,cert.pem,key.pem}", c.OvnSSLCA, c.OvnSSLCert, c.OvnSSLKey)
+	}
+	if c.LogFormat != "text" {
+		t.Fatalf("flag LogFormat = %q, want %q", c.LogFormat, "text")
+	}
+	if c.ScrapeCoalesce != 0 {
+		t.Fatalf("flag ScrapeCoalesce = %v, want 0", c.ScrapeCoalesce)
+	}
+}
+
+func TestParseOvnSSLValidation(t *testing.T) {
+	t.Setenv("ORE_OVN_SSL_CA", "")
+	t.Setenv("ORE_OVN_SSL_CERT", "")
+	t.Setenv("ORE_OVN_SSL_KEY", "")
+
+	// CA-only is accepted.
+	c, err := Parse([]string{"--ovn.ssl-ca=/etc/ovn/ca.pem"})
+	if err != nil {
+		t.Fatalf("CA-only: unexpected error: %v", err)
+	}
+	if c.OvnSSLCA != "/etc/ovn/ca.pem" || c.OvnSSLCert != "" || c.OvnSSLKey != "" {
+		t.Fatalf("CA-only fields = (%q, %q, %q)", c.OvnSSLCA, c.OvnSSLCert, c.OvnSSLKey)
+	}
+
+	// Cert + key together is accepted.
+	c, err = Parse([]string{"--ovn.ssl-cert=/etc/ovn/c.pem", "--ovn.ssl-key=/etc/ovn/c.key"})
+	if err != nil {
+		t.Fatalf("cert+key: unexpected error: %v", err)
+	}
+	if c.OvnSSLCert != "/etc/ovn/c.pem" || c.OvnSSLKey != "/etc/ovn/c.key" {
+		t.Fatalf("cert+key fields = (%q, %q)", c.OvnSSLCert, c.OvnSSLKey)
+	}
+
+	// Cert-only and key-only are rejected.
+	for _, argv := range [][]string{
+		{"--ovn.ssl-cert=/etc/ovn/c.pem"},
+		{"--ovn.ssl-key=/etc/ovn/c.key"},
+	} {
+		if _, err := Parse(argv); err == nil || !strings.Contains(err.Error(), "must be set together") {
+			t.Fatalf("Parse(%v): err = %v, want must-be-set-together error", argv, err)
+		}
+	}
+
+	// Env cert-only and key-only are also rejected.
+	t.Setenv("ORE_OVN_SSL_CERT", "/etc/ovn/c.pem")
+	if _, err := Parse(nil); err == nil || !strings.Contains(err.Error(), "must be set together") {
+		t.Fatalf("env cert-only: err = %v, want must-be-set-together error", err)
+	}
+	t.Setenv("ORE_OVN_SSL_CERT", "")
+	t.Setenv("ORE_OVN_SSL_KEY", "/etc/ovn/c.key")
+	if _, err := Parse(nil); err == nil || !strings.Contains(err.Error(), "must be set together") {
+		t.Fatalf("env key-only: err = %v, want must-be-set-together error", err)
+	}
+}
+
+func TestParseLogFormatValidation(t *testing.T) {
+	t.Setenv("ORE_LOG_FORMAT", "")
+
+	for _, tc := range []struct{ in, want string }{
+		{"text", "text"},
+		{" text ", "text"},
+		{"JSON", "json"},
+		{" Json ", "json"},
+	} {
+		c, err := Parse([]string{"--log.format=" + tc.in})
+		if err != nil || c.LogFormat != tc.want {
+			t.Fatalf("Parse(--log.format=%q) = %v, %v; want %q", tc.in, c, err, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"", "yaml", "logfmt", "console"} {
+		if _, err := Parse([]string{"--log.format=" + bad}); err == nil || !strings.Contains(err.Error(), "invalid --log.format") {
+			t.Fatalf("Parse(--log.format=%q): err = %v, want invalid --log.format error", bad, err)
+		}
+	}
+
+	t.Setenv("ORE_LOG_FORMAT", "yaml")
+	if _, err := Parse(nil); err == nil || !strings.Contains(err.Error(), "invalid --log.format") {
+		t.Fatalf("env invalid ORE_LOG_FORMAT: err = %v, want invalid --log.format error", err)
+	}
+}
+
+func TestParseScrapeCoalesceValidation(t *testing.T) {
+	t.Setenv("ORE_SCRAPE_COALESCE", "")
+
+	for _, tc := range []struct {
+		in   string
+		want time.Duration
+	}{
+		{"0", 0},
+		{"5s", 5 * time.Second},
+	} {
+		c, err := Parse([]string{"--scrape.coalesce=" + tc.in})
+		if err != nil || c.ScrapeCoalesce != tc.want {
+			t.Fatalf("Parse(--scrape.coalesce=%q) = %v, %v; want %v", tc.in, c, err, tc.want)
+		}
+	}
+
+	if _, err := Parse([]string{"--scrape.coalesce=-1s"}); err == nil || !strings.Contains(err.Error(), "invalid --scrape.coalesce") {
+		t.Fatalf("negative --scrape.coalesce: err = %v, want invalid --scrape.coalesce error", err)
+	}
+
+	t.Setenv("ORE_SCRAPE_COALESCE", "-2s")
+	if _, err := Parse(nil); err == nil || !strings.Contains(err.Error(), "invalid --scrape.coalesce") {
+		t.Fatalf("env negative ORE_SCRAPE_COALESCE: err = %v, want invalid --scrape.coalesce error", err)
 	}
 }
