@@ -4,117 +4,26 @@ package collector
 
 import (
 	"context"
-	"log"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/janotherson/ovn-port-metrics-exporter/internal/config"
 )
 
-// TestScrapeCtxHolderFIFO pins the pairing semantics of the request-context
-// shim: pops hand out pushes in FIFO order (identified by a parent value,
-// which survives the WithoutCancel decoupling), pop transfers cancel
-// ownership to the caller, an exhausted holder pops nil (direct Collect
-// callers without HTTP), a canceled entry at the head is discarded instead
-// of poisoning a live scrape, and remove drops only a never-popped push.
-func TestScrapeCtxHolderFIFO(t *testing.T) {
-	type ctxKey struct{}
-	var h scrapeCtxHolder
-	if ctx, cancel := h.pop(); ctx != nil || cancel != nil {
-		t.Fatalf("empty pop = %v, want nil", ctx)
-	}
-
-	ctxA := context.WithValue(context.Background(), ctxKey{}, "a")
-	ctxB := context.WithValue(context.Background(), ctxKey{}, "b")
-
-	h.push(ctxA)
-	h.push(ctxB)
-	ctx1, cancel1 := h.pop()
-	if ctx1 == nil || cancel1 == nil {
-		t.Fatal("pop returned nil for a pending push")
-	}
-	if v, _ := ctx1.Value(ctxKey{}).(string); v != "a" {
-		t.Fatalf("first pop carried parent %q, want \"a\" (FIFO order broken)", v)
-	}
-	// Ownership transferred: canceling via the popped handle works, and the
-	// pusher's context identity is decoupled (WithoutCancel).
-	cancel1()
-	if ctx1.Err() == nil {
-		t.Fatal("popped cancel did not take effect")
-	}
-	_ = ctxA // the pusher canceling its own ctx must NOT affect the popped one:
-	// pinned by TestScrapeBudgetDecoupledFromRequestContext below.
-
-	ctx2, cancel2 := h.pop()
-	if ctx2 == nil {
-		t.Fatal("second pop returned nil")
-	}
-	defer cancel2()
-	if v, _ := ctx2.Value(ctxKey{}).(string); v != "b" {
-		t.Fatalf("second pop carried parent %q, want \"b\"", v)
-	}
-
-	// remove cancels and drops a queued (never-popped) entry before pop.
-	h.push(ctxB)
-	h.remove(ctxB) // the handler aborted before its Collect
-	if ctx3, _ := h.pop(); ctx3 != nil {
-		t.Fatalf("removed context still pending: %v", ctx3)
-	}
-
-	// remove is a no-op for an already-popped context (ownership transferred).
-	h.push(ctxA)
-	ctx4, cancel4 := h.pop()
-	defer cancel4()
-	h.remove(ctxA)
-	if ctx4.Err() != nil {
-		t.Fatal("remove canceled an already-popped (owned) context")
-	}
-	if ctx5, _ := h.pop(); ctx5 != nil {
-		t.Fatalf("popped context re-appeared after remove: %v", ctx5)
-	}
-
-	// A non-comparable Context value must not panic on remove.
-	type nonComparableCtx struct {
-		context.Context
-		tags []string
-	}
-	nc := nonComparableCtx{Context: context.Background(), tags: []string{"x"}}
-	h.push(nc)
-	h.remove(nc)
-	if _, cancelNC := h.pop(); cancelNC != nil {
-		cancelNC()
-	}
-
-	// A dead entry at the head is discarded, not handed to a live scrape.
-	deadParent, deadParentCancel := context.WithCancel(context.Background())
-	defer deadParentCancel()
-	dead, deadStop := context.WithCancel(context.WithoutCancel(deadParent))
-	h.mu.Lock()
-	h.pending = append(h.pending, scrapeCtxEntry{key: deadParent, ctx: dead, cancel: deadStop})
-	h.mu.Unlock()
-	deadStop() // the queued entry's scrape was aborted while queued
-	h.push(ctxA)
-	ctx6, cancel6 := h.pop()
-	defer cancel6()
-	if v, _ := ctx6.Value(ctxKey{}).(string); v != "a" {
-		t.Fatal("pop handed out a dead context instead of skipping it")
-	}
-	if dead.Err() == nil {
-		t.Fatal("discarded dead entry was not canceled")
-	}
-}
-
-// TestScrapeBudgetDecoupledFromRequestContext pins the handler-lifetime
-// decoupling: a canceled request context (client aborted, handler returned)
-// must NOT abort a scrape that runs under the pushed context — the
-// FIFO-swap case where a healthy scrape would otherwise inherit a dead
-// parent and emit a false partial result. The scrape still completes with
-// its real (transport) errors, the pushed context is consumed exactly once,
-// and DropScrapeContext after the pop is a no-op.
-func TestScrapeBudgetDecoupledFromRequestContext(t *testing.T) {
+// TestScrapeDetachedFromClientCancel verifies that canceling the initiating
+// client's context does not cancel or poison the shared doScrape flight.
+func TestScrapeDetachedFromClientCancel(t *testing.T) {
 	cfg := &config.Config{
 		Bridge:             "br-test",
 		OvsRundir:          filepath.Join(t.TempDir(), "missing"),
@@ -122,53 +31,258 @@ func TestScrapeBudgetDecoupledFromRequestContext(t *testing.T) {
 		OvnSB:              "unix:/nonexistent-ore-test.sock",
 		ScrapeBudget:       time.Minute,
 	}
-	e := New(cfg, log.New(os.Stderr, "test ", 0))
+	e := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer e.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // the pushing handler returned / the client went away
-	e.PushScrapeContext(ctx)
-	defer e.DropScrapeContext(ctx)
+	cancel()
 
-	res := e.scrape()
+	res := e.scrape(ctx)
+	if res == nil {
+		t.Fatal("initiating caller got nil scrapeResult")
+	}
 	if err := res.errs["sb"]; err == nil || strings.Contains(err.Error(), "scrape budget exceeded") {
-		t.Fatalf("sb error = %v: canceled parent leaked into the scrape (decoupling broken), want a transport error", err)
+		t.Fatalf("sb error = %v: canceled client leaked into scrape, want transport error", err)
 	}
-	// The pushed context was consumed by this scrape, not left for the next.
-	if _, still := e.scrapeCtxs.pop(); still != nil {
-		t.Fatal("scrape did not pop the pushed request context")
-	}
-	// The scrape completed its bookkeeping: the traffic section is degraded
-	// (SB is genuinely unreachable here), not budget-poisoned.
 	if res.routerOK {
 		t.Fatal("traffic section must be degraded when the SB load failed")
 	}
 }
 
-// TestScrapeBudgetSkipsLateSBPhase pins the <2s guard: when the budget is
-// effectively spent, a new SB select is not even started (a fresh select
-// cannot complete in the remaining time and would only burn budget the
-// still-running OF dumps need); the phase records the error like any other
-// source failure.
+// TestScrapeBudgetSkipsLateSBPhase verifies the <2s guard skips starting a
+// doomed SB select when the scrape budget is already exhausted.
 func TestScrapeBudgetSkipsLateSBPhase(t *testing.T) {
 	cfg := &config.Config{
 		Bridge:             "br-test",
 		OvsRundir:          filepath.Join(t.TempDir(), "missing"),
 		RouterPortsEnabled: true,
 		OvnSB:              "unix:/nonexistent-ore-test.sock",
-		ScrapeBudget:       time.Minute,
+		ScrapeBudget:       time.Nanosecond,
 	}
-	e := New(cfg, log.New(os.Stderr, "test ", 0))
+	e := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer e.Close()
 
-	// Simulate a spent budget deterministically: a 1ns budget is dead
-	// before any phase starts, so the guard trips on ctx.Err() with no
-	// dependence on wall-clock timing inside the test. (The pushed request
-	// context is decoupled from the handler lifetime and can no longer
-	// carry a pre-spent budget — see TestScrapeBudgetDecoupledFromRequestContext.)
-	cfg.ScrapeBudget = time.Nanosecond
-
-	res := e.scrape()
+	res := e.scrape(context.Background())
 	err := res.errs["sb"]
 	if err == nil || !strings.Contains(err.Error(), "not starting a new SB load") {
 		t.Fatalf("sb error = %v, want the <2s-guard skip error", err)
 	}
+}
+
+// startSlowFakeOVS listens on a unix OVSDB socket, counts transact calls, and
+// blocks each transact until release is closed (after signaling entered).
+func startSlowFakeOVS(t *testing.T, sock string, delay time.Duration, calls *atomic.Int64, release <-chan struct{}, entered chan<- struct{}) {
+	t.Helper()
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen %s: %v", sock, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				dec := json.NewDecoder(conn)
+				enc := json.NewEncoder(conn)
+				for {
+					var req struct {
+						ID     any    `json:"id"`
+						Method string `json:"method"`
+					}
+					if err := dec.Decode(&req); err != nil {
+						return
+					}
+					if req.Method == "transact" {
+						calls.Add(1)
+						if entered != nil {
+							select {
+							case entered <- struct{}{}:
+							default:
+							}
+						}
+						if release != nil {
+							<-release
+						}
+						if delay > 0 {
+							time.Sleep(delay)
+						}
+					}
+					reply := map[string]any{
+						"id": req.ID,
+						"result": []any{
+							map[string]any{"rows": []any{}},
+							map[string]any{"rows": []any{}},
+							map[string]any{"rows": []any{}},
+							map[string]any{"rows": []any{}},
+							map[string]any{"rows": []any{}},
+						},
+						"error": nil,
+					}
+					if err := enc.Encode(reply); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+}
+
+// TestScrapeInFlightCoalescingAndNoDoubleCount verifies that concurrent scrapes
+// share one backend flight, a waiter canceling its context does NOT poison the
+// shared flight, and scrape_errors_total is incremented exactly once.
+func TestScrapeInFlightCoalescingAndNoDoubleCount(t *testing.T) {
+	dir, err := os.MkdirTemp("", "coal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	var calls atomic.Int64
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	startSlowFakeOVS(t, filepath.Join(dir, "db.sock"), 0, &calls, release, entered)
+
+	cfg := &config.Config{
+		Bridge:               "br-test",
+		OvsRundir:            dir,
+		Chassis:              "ch-coal",
+		InternalPortsEnabled: false,
+		OfAggregateEnabled:   true, // mgmt socket missing -> records of-aggregate error once
+		ScrapeBudget:         10 * time.Second,
+	}
+	e := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer e.Close()
+
+	var (
+		res1, res2, res3 *scrapeResult
+		wg               sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		res1 = e.scrape(context.Background())
+	}()
+
+	<-entered
+
+	// Second caller shares the in-flight scrape and gets the same result.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		res2 = e.scrape(context.Background())
+	}()
+
+	// Third caller cancels while waiting; must return nil without aborting flight.
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		res3 = e.scrape(waitCtx)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	waitCancel()
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if calls.Load() != 1 {
+		t.Fatalf("OVS transact calls = %d, want 1 (in-flight coalescing broken)", calls.Load())
+	}
+	if res1 == nil || res2 == nil {
+		t.Fatalf("expected non-nil results for live callers: res1=%v res2=%v", res1, res2)
+	}
+	if res1 != res2 {
+		t.Fatal("concurrent callers did not share the same *scrapeResult")
+	}
+	if res3 != nil {
+		t.Fatal("canceled waiter should have returned nil")
+	}
+
+	// Emit through CollectWithContext for both shared callers; error counter must
+	// still be exactly 1 (never double-counted).
+	reg := prometheus.NewRegistry()
+	_ = reg.Register(e.CollectorFor(context.Background()))
+	ch := make(chan prometheus.Metric, 64)
+	go func() {
+		e.emitScrape(ch, res1)
+		e.emitScrape(ch, res2)
+		close(ch)
+	}()
+	var errCount float64
+	for _, nm := range collectNamed(t, ch) {
+		if nm.d.GetCounter() != nil && labels(nm.d)["source"] == "of-aggregate" {
+			errCount = nm.d.GetCounter().GetValue()
+		}
+	}
+	if errCount != 1 {
+		t.Fatalf("ovn_port_metrics_scrape_errors_total{source=of-aggregate} = %v, want 1 (double-counted?)", errCount)
+	}
+}
+
+// TestScrapeCoalesceTTL verifies that ScrapeCoalesce > 0 reuses a completed
+// scrape result within the window and ScrapeCoalesce == 0 does not.
+func TestScrapeCoalesceTTL(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ttlc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	var calls atomic.Int64
+	startSlowFakeOVS(t, filepath.Join(dir, "db.sock"), 0, &calls, nil, nil)
+
+	cfg := &config.Config{
+		Bridge:         "br-test",
+		OvsRundir:      dir,
+		Chassis:        "ch-ttl",
+		ScrapeCoalesce: 250 * time.Millisecond,
+	}
+	e := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer e.Close()
+
+	r1 := e.scrape(context.Background())
+	r2 := e.scrape(context.Background())
+	if r1 != r2 || calls.Load() != 1 {
+		t.Fatalf("expected TTL coalesce reuse (same ptr, calls=1), got same=%v calls=%d", r1 == r2, calls.Load())
+	}
+
+	// Disable TTL coalescing: sequential scrapes run fresh backend calls.
+	cfg.ScrapeCoalesce = 0
+	r3 := e.scrape(context.Background())
+	r4 := e.scrape(context.Background())
+	if r3 == r4 || calls.Load() != 3 {
+		t.Fatalf("with ScrapeCoalesce=0 expected distinct scrapes (calls=3), got same=%v calls=%d", r3 == r4, calls.Load())
+	}
+}
+
+// TestExporterReadyStartClose verifies Ready() and idempotent Start()/Close()
+// lifecycle without spawning background goroutines in New().
+func TestExporterReadyStartClose(t *testing.T) {
+	// Traffic disabled -> ready immediately; Start is a no-op.
+	eOff := New(&config.Config{Bridge: "br-test", OvsRundir: filepath.Join(t.TempDir(), "missing")}, nil)
+	if !eOff.Ready() {
+		t.Fatal("exporter with traffic disabled must be ready immediately")
+	}
+	eOff.Start()
+	eOff.Start()
+	eOff.Close()
+
+	// Traffic enabled, cold -> not ready; Start+Close exits cleanly.
+	eOn := New(&config.Config{
+		Bridge:             "br-test",
+		OvsRundir:          filepath.Join(t.TempDir(), "missing"),
+		RouterPortsEnabled: true,
+		CacheSBMonitor:     true,
+		ScrapeBudget:       100 * time.Millisecond,
+	}, nil)
+	if eOn.Ready() {
+		t.Fatal("cold exporter with traffic enabled must not be ready")
+	}
+	eOn.Start()
+	eOn.Close()
 }

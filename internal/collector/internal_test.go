@@ -3,7 +3,7 @@
 package collector
 
 import (
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +31,7 @@ func collectLabels(t *testing.T, m prometheus.Metric) (map[string]string, float6
 }
 
 func TestEmitInternalIfaceStats(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int"}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{Bridge: "br-int"}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	res := &scrapeResult{
 		st: &state.State{
 			ChassisID: "test-ch",
@@ -164,7 +164,7 @@ func TestReadNetdevStatsErrorMessages(t *testing.T) {
 }
 
 func TestEmitNetdevStats(t *testing.T) {
-	e := New(&config.Config{}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	res := &scrapeResult{
 		netdev: []netdevStat{{Name: "genev_sys_6081", Stats: map[string]uint64{"tx_dropped": 420, "rx_dropped": 0}}},
 	}
@@ -196,7 +196,7 @@ func TestEmitNetdevStats(t *testing.T) {
 }
 
 func TestEmitInternalIfaceStatsSBOutageWithOVS(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int"}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{Bridge: "br-int"}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	res := &scrapeResult{
 		st: nil,
 		ovs: &state.State{

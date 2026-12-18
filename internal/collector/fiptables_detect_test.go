@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -257,8 +257,8 @@ func TestCountFIPMatchedFlows(t *testing.T) {
 // pair alive — after 3 consecutive "healthy" scrapes the cache is dropped
 // so the next scrape re-detects.
 func TestFIPVanishWrongShapeDoesNotKeepCache(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(io.Discard, "", 0))
-	e.fipDetected = &[2]uint8{13, 49}
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e.fip.detected = &[2]uint8{13, 49}
 	res := &scrapeResult{
 		st: fipTestState(true), fipROK: true, fipDnatT: 13, fipSnatT: 49,
 		// Wrong shape: the commit tables' flows match the inventory
@@ -269,11 +269,11 @@ func TestFIPVanishWrongShapeDoesNotKeepCache(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		e.fipNoteMatched(res)
 	}
-	if e.fipDetected != nil {
+	if e.fip.detected != nil {
 		t.Fatal("commit-shaped flows must not keep the cached pair alive (re-detection must trigger)")
 	}
-	if e.fipPrevPair == nil || (*e.fipPrevPair)[0] != 13 || (*e.fipPrevPair)[1] != 49 {
-		t.Fatalf("fipPrevPair = %v, want the replaced pair (13, 49)", e.fipPrevPair)
+	if e.fip.prevPair == nil || (*e.fip.prevPair)[0] != 13 || (*e.fip.prevPair)[1] != 49 {
+		t.Fatalf("fipPrevPair = %v, want the replaced pair (13, 49)", e.fip.prevPair)
 	}
 }
 
@@ -283,7 +283,7 @@ func TestFIPVanishWrongShapeDoesNotKeepCache(t *testing.T) {
 // FIP traffic — detector, vanish probe and emitter accept exactly the same
 // shapes.
 func TestFIPVanishGraceWindowNotEmitted(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(io.Discard, "", 0))
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	st := fipTestState(true)
 	res := &scrapeResult{
 		st: st, fipROK: true, fipDnatT: 13, fipSnatT: 49,
@@ -310,8 +310,8 @@ func TestFIPVanishGraceWindowNotEmitted(t *testing.T) {
 // freezing it, so a recreated FIP inventory starts counting from 0 — a
 // frozen 2 would drop the recreated epoch's cache after a single scrape.
 func TestFIPVanishResetsOnEmptyInventorySuppression(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(io.Discard, "", 0))
-	e.fipDetected = &[2]uint8{13, 49}
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e.fip.detected = &[2]uint8{13, 49}
 	st := fipTestState(true)
 	stEmpty := fipTestState(true)
 	stEmpty.FIPs = nil
@@ -323,23 +323,23 @@ func TestFIPVanishResetsOnEmptyInventorySuppression(t *testing.T) {
 	}
 	e.fipNoteMatched(zeroMatch(st))
 	e.fipNoteMatched(zeroMatch(st))
-	if e.fipVanish != 2 {
-		t.Fatalf("fipVanish = %d, want 2 after two zero-match scrapes", e.fipVanish)
+	if e.fip.vanish != 2 {
+		t.Fatalf("fipVanish = %d, want 2 after two zero-match scrapes", e.fip.vanish)
 	}
 
 	// The FIPs disappear: the empty-inventory scrape resets the counter.
 	e.fipNoteMatched(zeroMatch(stEmpty))
-	if e.fipVanish != 0 {
-		t.Fatalf("fipVanish = %d after the empty-inventory scrape, want 0 (no frozen mid-count)", e.fipVanish)
+	if e.fip.vanish != 0 {
+		t.Fatalf("fipVanish = %d after the empty-inventory scrape, want 0 (no frozen mid-count)", e.fip.vanish)
 	}
-	if e.fipDetected == nil {
+	if e.fip.detected == nil {
 		t.Fatal("the empty-inventory scrape must not drop the cached pair itself")
 	}
 
 	// FIPs recreated: one fresh zero-match scrape must NOT drop the pair.
 	e.fipNoteMatched(zeroMatch(st))
-	if e.fipVanish != 1 || e.fipDetected == nil {
-		t.Fatalf("recreated epoch must count from 0: vanish=%d detected=%v", e.fipVanish, e.fipDetected)
+	if e.fip.vanish != 1 || e.fip.detected == nil {
+		t.Fatalf("recreated epoch must count from 0: vanish=%d detected=%v", e.fip.vanish, e.fip.detected)
 	}
 }
 
@@ -349,11 +349,11 @@ func TestFIPVanishResetsOnEmptyInventorySuppression(t *testing.T) {
 // no-local-FIP warn (same contract as TestWarnFIPInventoryEmpty).
 func TestFIPNoMatchesWarnsOnce(t *testing.T) {
 	var buf bytes.Buffer
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(&buf, "test ", 0))
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(&buf, nil)))
 	for i := 0; i < 3; i++ {
 		e.warnFIPDetectNoMatches()
 	}
-	if got := strings.Count(buf.String(), "[warn] fip table auto-detection: no FIP flows realized on this chassis"); got != 1 {
+	if got := strings.Count(buf.String(), "fip table auto-detection: no FIP flows realized on this chassis"); got != 1 {
 		t.Fatalf("no-matches warn count = %d, want 1:\n%s", got, buf.String())
 	}
 	if !strings.Contains(buf.String(), "the FIP router may be realized on other nodes") {
@@ -369,7 +369,7 @@ func TestFIPNoMatchesWarnsOnce(t *testing.T) {
 // again (recovery reset, same contract as failingSources).
 func TestFIPDetectAmbiguousWarn(t *testing.T) {
 	var buf bytes.Buffer
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(&buf, "test ", 0))
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(&buf, nil)))
 	st := fipTestState(true)
 	ambiguous := []ofclient.FlowStat{
 		detFlow(20, 7, "203.0.113.7", "", "bare"),
@@ -379,7 +379,7 @@ func TestFIPDetectAmbiguousWarn(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		e.fipDetect(res, ambiguous)
 	}
-	if n := strings.Count(buf.String(), "[warn] fip table auto-detection is ambiguous"); n != 1 {
+	if n := strings.Count(buf.String(), "fip table auto-detection is ambiguous"); n != 1 {
 		t.Fatalf("ambiguous warn count = %d, want 1:\n%s", n, buf.String())
 	}
 	if strings.Contains(buf.String(), "no flows matching the SB FIP inventory") {
@@ -398,7 +398,7 @@ func TestFIPDetectAmbiguousWarn(t *testing.T) {
 	if !res.fipROK || res.fipDnatT != 13 || res.fipSnatT != 49 {
 		t.Fatalf("recovery detection = ok=%v (%d,%d), want true (13,49)", res.fipROK, res.fipDnatT, res.fipSnatT)
 	}
-	if !strings.Contains(buf.String(), "[info] fip table auto-detection recovered") {
+	if !strings.Contains(buf.String(), "fip table auto-detection recovered") {
 		t.Errorf("recovery must be logged (info):\n%s", buf.String())
 	}
 
@@ -408,7 +408,7 @@ func TestFIPDetectAmbiguousWarn(t *testing.T) {
 	if res.fipROK {
 		t.Error("recurred ambiguity must degrade fipROK again")
 	}
-	if n := strings.Count(buf.String(), "[warn] fip table auto-detection is ambiguous"); n != 2 {
+	if n := strings.Count(buf.String(), "fip table auto-detection is ambiguous"); n != 2 {
 		t.Fatalf("ambiguous warn after recovery = %d, want 2 (re-warned on recurrence):\n%s", n, buf.String())
 	}
 }
@@ -418,9 +418,9 @@ func TestFIPDetectAmbiguousWarn(t *testing.T) {
 // fipNoMatchesWarned so a later no-matches episode re-warns.
 func TestFIPNoMatchesWarnRecoveryReset(t *testing.T) {
 	var buf bytes.Buffer
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(&buf, "test ", 0))
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(&buf, nil)))
 	st := fipTestState(true)
-	const wantWarn = "[warn] fip table auto-detection: no FIP flows realized on this chassis"
+	const wantWarn = "fip table auto-detection: no FIP flows realized on this chassis"
 	res := &scrapeResult{st: st, fipROK: true}
 	// Episode 1: no matches.
 	e.fipDetect(res, []ofclient.FlowStat{
@@ -451,7 +451,7 @@ func TestFIPNoMatchesWarnRecoveryReset(t *testing.T) {
 // between does NOT reset the dedup).
 func TestWarnFIPInventoryEmptyRecoveryReset(t *testing.T) {
 	var buf bytes.Buffer
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(&buf, "test ", 0))
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(&buf, nil)))
 	stEmpty := fipTestState(true)
 	stEmpty.FIPs = nil
 	stEmpty.FIPsByLogicalIP = map[string][]int{}
@@ -461,19 +461,19 @@ func TestWarnFIPInventoryEmptyRecoveryReset(t *testing.T) {
 	e.warnFIPInventoryEmpty(emptyRes(true))  // episode 1: warn
 	e.warnFIPInventoryEmpty(emptyRes(true))  // deduped
 	e.warnFIPInventoryEmpty(emptyRes(false)) // degraded scrape: no reset, no warn
-	if n := strings.Count(buf.String(), "[warn] per-FIP inventory is empty"); n != 1 {
+	if n := strings.Count(buf.String(), "per-FIP inventory is empty"); n != 1 {
 		t.Fatalf("empty-inventory warn count = %d, want 1:\n%s", n, buf.String())
 	}
 
 	// Recovery: healthy scrape with a non-empty inventory.
 	e.warnFIPInventoryEmpty(&scrapeResult{st: fipTestState(true), fipROK: true})
-	if !strings.Contains(buf.String(), "[info] per-FIP inventory recovered") {
+	if !strings.Contains(buf.String(), "per-FIP inventory recovered") {
 		t.Errorf("inventory recovery must be logged (info):\n%s", buf.String())
 	}
 
 	// Episode 2: empty again -> warns again.
 	e.warnFIPInventoryEmpty(emptyRes(true))
-	if n := strings.Count(buf.String(), "[warn] per-FIP inventory is empty"); n != 2 {
+	if n := strings.Count(buf.String(), "per-FIP inventory is empty"); n != 2 {
 		t.Fatalf("empty-inventory warn after recovery = %d, want 2:\n%s", n, buf.String())
 	}
 }
@@ -484,8 +484,8 @@ func TestWarnFIPInventoryEmptyRecoveryReset(t *testing.T) {
 // the third, and any matching scrape resets the counter; override mode and
 // empty inventory never count.
 func TestFIPVanishReDetectTrigger(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(io.Discard, "", 0))
-	e.fipDetected = &[2]uint8{13, 49}
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e.fip.detected = &[2]uint8{13, 49}
 	st := fipTestState(true)
 
 	emptyRes := func() *scrapeResult {
@@ -493,34 +493,34 @@ func TestFIPVanishReDetectTrigger(t *testing.T) {
 	}
 	e.fipNoteMatched(emptyRes())
 	e.fipNoteMatched(emptyRes())
-	if e.fipDetected == nil {
+	if e.fip.detected == nil {
 		t.Fatal("cached pair dropped before 3 consecutive zero-match scrapes")
 	}
 	e.fipNoteMatched(emptyRes())
-	if e.fipDetected != nil {
+	if e.fip.detected != nil {
 		t.Fatal("cached pair must be dropped on the 3rd consecutive zero-match scrape")
 	}
-	if e.fipPrevPair == nil || (*e.fipPrevPair)[0] != 13 || (*e.fipPrevPair)[1] != 49 {
-		t.Fatalf("fipPrevPair = %v, want the replaced pair (13, 49)", e.fipPrevPair)
+	if e.fip.prevPair == nil || (*e.fip.prevPair)[0] != 13 || (*e.fip.prevPair)[1] != 49 {
+		t.Fatalf("fipPrevPair = %v, want the replaced pair (13, 49)", e.fip.prevPair)
 	}
 
 	// A matching scrape (BOTH roles present) resets the counter; a scrape
 	// missing either role (e.g. single-table OVN 24.03->26.03 upgrade 13/46->13/49)
 	// increments fipVanish and triggers re-detection after 3 scrapes.
-	e.fipDetected = &[2]uint8{13, 49}
-	e.fipVanish = 2
+	e.fip.detected = &[2]uint8{13, 49}
+	e.fip.vanish = 2
 	matched := &scrapeResult{
 		st: st, fipROK: true, fipDnatT: 13, fipSnatT: 49,
 		fipDnat: []ofclient.FlowStat{detFlow(13, 7, "203.0.113.7", "", "bare")},
 		fipSnat: []ofclient.FlowStat{detFlow(49, 7, "", "10.0.0.5", "bare")},
 	}
 	e.fipNoteMatched(matched)
-	if e.fipVanish != 0 || e.fipDetected == nil {
-		t.Fatalf("matching scrape must reset the vanish counter (vanish=%d)", e.fipVanish)
+	if e.fip.vanish != 0 || e.fip.detected == nil {
+		t.Fatalf("matching scrape must reset the vanish counter (vanish=%d)", e.fip.vanish)
 	}
 
 	// Only dnat matches (egress table moved from 46 to 49): vanishes in 3 scrapes.
-	e.fipDetected = &[2]uint8{13, 46}
+	e.fip.detected = &[2]uint8{13, 46}
 	partial := &scrapeResult{
 		st: st, fipROK: true, fipDnatT: 13, fipSnatT: 46,
 		fipDnat: []ofclient.FlowStat{detFlow(13, 7, "203.0.113.7", "", "bare")},
@@ -528,17 +528,17 @@ func TestFIPVanishReDetectTrigger(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		e.fipNoteMatched(partial)
 	}
-	if e.fipDetected != nil {
+	if e.fip.detected != nil {
 		t.Fatal("single-role vanish (unsnat matched, undnat missing) must drop the cached pair after 3 scrapes")
 	}
 
 	// Override mode: never counts.
-	e2 := New(&config.Config{Chassis: "ch", FIPEnabled: true, TableFIPDnat: 13, TableFIPSnat: 49}, log.New(io.Discard, "", 0))
-	e2.fipDetected = &[2]uint8{13, 49}
+	e2 := New(&config.Config{Chassis: "ch", FIPEnabled: true, TableFIPDnat: 13, TableFIPSnat: 49}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e2.fip.detected = &[2]uint8{13, 49}
 	for i := 0; i < 5; i++ {
 		e2.fipNoteMatched(emptyRes())
 	}
-	if e2.fipDetected == nil {
+	if e2.fip.detected == nil {
 		t.Fatal("override mode must never trigger re-detection")
 	}
 
@@ -547,12 +547,12 @@ func TestFIPVanishReDetectTrigger(t *testing.T) {
 	st0.FIPs = nil
 	st0.FIPsByLogicalIP = map[string][]int{}
 	st0.FIPsByExternalIP = map[string][]int{}
-	e3 := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(io.Discard, "", 0))
-	e3.fipDetected = &[2]uint8{13, 49}
+	e3 := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e3.fip.detected = &[2]uint8{13, 49}
 	for i := 0; i < 5; i++ {
 		e3.fipNoteMatched(&scrapeResult{st: st0, fipROK: true})
 	}
-	if e3.fipDetected == nil {
+	if e3.fip.detected == nil {
 		t.Fatal("empty inventory must not trigger re-detection")
 	}
 }
@@ -561,7 +561,7 @@ func TestFIPVanishReDetectTrigger(t *testing.T) {
 // the first-detection info log.
 func TestFIPDetectTransitionWarn(t *testing.T) {
 	var buf bytes.Buffer
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(&buf, "test ", 0))
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(&buf, nil)))
 	st := fipTestState(true)
 	flows := []ofclient.FlowStat{
 		detFlow(14, 7, "203.0.113.7", "", "bare"),
@@ -574,7 +574,7 @@ func TestFIPDetectTransitionWarn(t *testing.T) {
 	if res.fipDnatT != 14 || res.fipSnatT != 50 || len(res.fipDnat) != 1 {
 		t.Fatalf("detection result = (%d, %d, %d flows)", res.fipDnatT, res.fipSnatT, len(res.fipDnat))
 	}
-	if strings.Contains(buf.String(), "[warn] fip tables changed") {
+	if strings.Contains(buf.String(), "fip tables changed") {
 		t.Fatalf("first detection must not log a transition warn:\n%s", buf.String())
 	}
 	if !strings.Contains(buf.String(), "ingress(unsnat)=14 egress(undnat)=50") {
@@ -582,19 +582,19 @@ func TestFIPDetectTransitionWarn(t *testing.T) {
 	}
 
 	// Re-detection to different tables: warn exactly once with old->new.
-	e.fipPrevPair = &[2]uint8{13, 49}
+	e.fip.prevPair = &[2]uint8{13, 49}
 	e.fipDetect(res, flows)
-	if n := strings.Count(buf.String(), "[warn] fip tables changed: 13/49 -> 14/50"); n != 1 {
+	if n := strings.Count(buf.String(), "fip tables changed: 13/49 -> 14/50"); n != 1 {
 		t.Fatalf("transition warn count = %d, want 1:\n%s", n, buf.String())
 	}
-	if e.fipPrevPair != nil {
+	if e.fip.prevPair != nil {
 		t.Error("fipPrevPair must be consumed by the detection")
 	}
 
 	// Re-detection to the same tables: no duplicate warn.
-	e.fipPrevPair = &[2]uint8{14, 50}
+	e.fip.prevPair = &[2]uint8{14, 50}
 	e.fipDetect(res, flows)
-	if n := strings.Count(buf.String(), "[warn] fip tables changed"); n != 1 {
+	if n := strings.Count(buf.String(), "fip tables changed"); n != 1 {
 		t.Fatalf("same-table re-detection must not warn again:\n%s", buf.String())
 	}
 }
@@ -854,7 +854,7 @@ func fipDetectScrapeEnvRows(t *testing.T, withFIPs bool) (*Exporter, *fipOFServe
 		ScrapeBudget: time.Minute,
 		CacheSBTTL:   time.Minute,
 	}
-	e := New(cfg, log.New(&buf, "test ", 0))
+	e := New(cfg, slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { e.loader.Close() })
 	return e, of, &buf
 }
@@ -876,7 +876,7 @@ func TestFIPAutoDetectScrapeLifecycle(t *testing.T) {
 	// Scrape 1 (26.03 pipeline): one all-tables dump, detection -> 13/49.
 	tables, all := fipDetectFixture(13, 18, 49, 51)
 	of.setFlows(tables, all)
-	res := e.scrape()
+	res := e.scrape(t.Context())
 	if !res.fipROK || res.fipDnatT != 13 || res.fipSnatT != 49 {
 		t.Fatalf("scrape 1: fipROK=%v tables=(%d,%d), want true (13,49)", res.fipROK, res.fipDnatT, res.fipSnatT)
 	}
@@ -886,13 +886,13 @@ func TestFIPAutoDetectScrapeLifecycle(t *testing.T) {
 	if len(res.fipDnat) != 1 || len(res.fipSnat) != 1 {
 		t.Fatalf("scrape 1 carved flows = %d/%d, want 1/1", len(res.fipDnat), len(res.fipSnat))
 	}
-	if !strings.Contains(buf.String(), "[info] fip tables auto-detected: ingress(unsnat)=13 egress(undnat)=49") {
+	if !strings.Contains(buf.String(), "fip tables auto-detected: ingress(unsnat)=13 egress(undnat)=49") {
 		t.Fatalf("scrape 1 must log the detection:\n%s", buf.String())
 	}
 
 	// Scrape 2: per-table dumps only (no all-tables dump in the common path).
 	n := len(of.requests())
-	res = e.scrape()
+	res = e.scrape(t.Context())
 	if res.fipDnatT != 13 || res.fipSnatT != 49 || !res.fipROK {
 		t.Fatalf("scrape 2: cached pair must serve (%d,%d) healthy, got (%d,%d) ok=%v", 13, 49, res.fipDnatT, res.fipSnatT, res.fipROK)
 	}
@@ -921,7 +921,7 @@ func TestFIPAutoDetectScrapeLifecycle(t *testing.T) {
 	of.setFlows(map[uint8][]byte{18: fipWireFlow(18, 7, "203.0.113.7", "", "dst")},
 		fipWireFlow(18, 7, "203.0.113.7", "", "dst"))
 	for i := 0; i < 3; i++ {
-		res = e.scrape()
+		res = e.scrape(t.Context())
 		if !res.fipROK {
 			t.Fatalf("vanish scrape %d: section must stay healthy (no series, but up=1)", i)
 		}
@@ -929,7 +929,7 @@ func TestFIPAutoDetectScrapeLifecycle(t *testing.T) {
 			t.Fatalf("vanish scrape %d: no flows must match", i)
 		}
 	}
-	if e.fipDetected != nil {
+	if e.fip.detected != nil {
 		t.Fatal("3 zero-match scrapes must have cleared the cached pair")
 	}
 
@@ -937,12 +937,12 @@ func TestFIPAutoDetectScrapeLifecycle(t *testing.T) {
 	// warn logged exactly once, emission resumes.
 	tables, all = fipDetectFixture(14, 18, 50, 51)
 	of.setFlows(tables, all)
-	res = e.scrape()
+	res = e.scrape(t.Context())
 	if !res.fipROK || res.fipDnatT != 14 || res.fipSnatT != 50 || len(res.fipDnat) != 1 {
 		t.Fatalf("scrape 6: re-detection = ok=%v (%d,%d) flows=%d, want true (14,50) with flows",
 			res.fipROK, res.fipDnatT, res.fipSnatT, len(res.fipDnat))
 	}
-	if n := strings.Count(buf.String(), "[warn] fip tables changed: 13/49 -> 14/50"); n != 1 {
+	if n := strings.Count(buf.String(), "fip tables changed: 13/49 -> 14/50"); n != 1 {
 		t.Fatalf("transition warn count = %d, want 1:\n%s", n, buf.String())
 	}
 }
@@ -958,7 +958,7 @@ func TestFIPAutoDetectSingleTableUpgrade2403To2603(t *testing.T) {
 	// Scrape 1 (OVN 24.03 pipeline): detects 13/46.
 	tables, all := fipDetectFixture(13, 16, 46, 48)
 	of.setFlows(tables, all)
-	res := e.scrape()
+	res := e.scrape(t.Context())
 	if !res.fipROK || res.fipDnatT != 13 || res.fipSnatT != 46 {
 		t.Fatalf("scrape 1: ok=%v (%d,%d), want true (13,46)", res.fipROK, res.fipDnatT, res.fipSnatT)
 	}
@@ -968,7 +968,7 @@ func TestFIPAutoDetectSingleTableUpgrade2403To2603(t *testing.T) {
 	tables, all = fipDetectFixture(13, 18, 49, 51)
 	of.setFlows(tables, all)
 	for i := 0; i < 3; i++ {
-		res = e.scrape()
+		res = e.scrape(t.Context())
 		if !res.fipROK {
 			t.Fatalf("upgrade vanish scrape %d: fipROK must stay true", i)
 		}
@@ -976,17 +976,17 @@ func TestFIPAutoDetectSingleTableUpgrade2403To2603(t *testing.T) {
 			t.Fatalf("upgrade vanish scrape %d: old table 46 must have 0 flows, got %d", i, len(res.fipSnat))
 		}
 	}
-	if e.fipDetected != nil {
+	if e.fip.detected != nil {
 		t.Fatal("single-table shift (13/46 -> 13/49) must drop cached pair after 3 scrapes")
 	}
 
 	// Next scrape re-detects 13/49 and resumes egress flow capture.
-	res = e.scrape()
+	res = e.scrape(t.Context())
 	if !res.fipROK || res.fipDnatT != 13 || res.fipSnatT != 49 || len(res.fipDnat) != 1 || len(res.fipSnat) != 1 {
 		t.Fatalf("re-detect after upgrade = ok=%v (%d,%d) flows=(%d,%d), want true (13,49) (1,1)",
 			res.fipROK, res.fipDnatT, res.fipSnatT, len(res.fipDnat), len(res.fipSnat))
 	}
-	if n := strings.Count(buf.String(), "[warn] fip tables changed: 13/46 -> 13/49"); n != 1 {
+	if n := strings.Count(buf.String(), "fip tables changed: 13/46 -> 13/49"); n != 1 {
 		t.Fatalf("upgrade warn count = %d, want 1:\n%s", n, buf.String())
 	}
 }
@@ -999,14 +999,14 @@ func TestFIPAutoDetectSingleTableUpgrade2403To2603(t *testing.T) {
 // pipeline tables activate) detection succeeds and resumes emission.
 func TestFIPNoMatchesHealthy(t *testing.T) {
 	e, of, buf := fipDetectScrapeEnv(t)
-	const wantWarn = "[warn] fip table auto-detection: no FIP flows realized on this chassis"
+	const wantWarn = "fip table auto-detection: no FIP flows realized on this chassis"
 
 	// Only commit-shaped flows: nothing to fingerprint -> NoMatches.
 	of.setFlows(map[uint8][]byte{18: fipWireFlow(18, 7, "203.0.113.7", "", "dst")},
 		fipWireFlow(18, 7, "203.0.113.7", "", "dst"))
 
 	scrapeCycle := func() *scrapeResult {
-		res := e.scrape()
+		res := e.scrape(t.Context())
 		ch := make(chan prometheus.Metric, 256)
 		go func() {
 			e.emitScrape(ch, res)
@@ -1078,10 +1078,10 @@ func TestFIPNoMatchesHealthy(t *testing.T) {
 	}
 
 	// Recovery after backoff window expires: pipeline appears; no second warn, series resume.
-	e.fipNextProbe = time.Time{}
+	e.fip.nextProbe = time.Time{}
 	tables, all := fipDetectFixture(13, 18, 49, 51)
 	of.setFlows(tables, all)
-	res := e.scrape()
+	res := e.scrape(t.Context())
 	if !res.fipROK || res.fipDnatT != 13 || res.fipSnatT != 49 {
 		t.Fatalf("recovery scrape = ok=%v (%d,%d), want true (13,49)", res.fipROK, res.fipDnatT, res.fipSnatT)
 	}
@@ -1103,27 +1103,27 @@ func TestFIPDetectBackoffAndTableStatsReset(t *testing.T) {
 	amb = append(amb, fipWireFlow(20, 7, "203.0.113.7", "", "bare")...)
 	amb = append(amb, fipWireFlow(20, 7, "", "10.0.0.5", "bare")...)
 	of.setFlows(nil, amb)
-	res := e.scrape()
-	if res.fipROK || !e.fipProbeDegraded || e.fipNextProbe.IsZero() {
-		t.Fatalf("scrape 1 ambiguous: fipROK=%v degraded=%v nextProbe=%v", res.fipROK, e.fipProbeDegraded, e.fipNextProbe)
+	res := e.scrape(t.Context())
+	if res.fipROK || !e.fip.probeDegraded || e.fip.nextProbe.IsZero() {
+		t.Fatalf("scrape 1 ambiguous: fipROK=%v degraded=%v nextProbe=%v", res.fipROK, e.fip.probeDegraded, e.fip.nextProbe)
 	}
-	res = e.scrape()
+	res = e.scrape(t.Context())
 	if res.fipROK || res.fipAllDump {
 		t.Fatalf("scrape 2 degraded backoff: fipROK=%v fipAllDump=%v, want false/false", res.fipROK, res.fipAllDump)
 	}
 
 	// 2. Table activation (0 -> >0 in OFPST_TABLE) clears backoff early.
 	e.fipNoteTableStats([]ofclient.TableStat{{TableID: 13, ActiveCount: 0}})
-	if e.fipNextProbe.IsZero() {
+	if e.fip.nextProbe.IsZero() {
 		t.Fatal("zero active flows must not clear backoff")
 	}
 	e.fipNoteTableStats([]ofclient.TableStat{{TableID: 13, ActiveCount: 5}})
-	if !e.fipNextProbe.IsZero() || e.fipProbeFails != 0 {
-		t.Fatalf("pipeline table activation must clear backoff (next=%v fails=%d)", e.fipNextProbe, e.fipProbeFails)
+	if !e.fip.nextProbe.IsZero() || e.fip.probeFails != 0 {
+		t.Fatalf("pipeline table activation must clear backoff (next=%v fails=%d)", e.fip.nextProbe, e.fip.probeFails)
 	}
 
 	// 3. Explicit override on commit tables logs an actionable WARN once per episode.
-	e2 := New(&config.Config{Chassis: "ch", FIPEnabled: true, TableFIPDnat: 18, TableFIPSnat: 51}, log.New(buf, "test ", 0))
+	e2 := New(&config.Config{Chassis: "ch", FIPEnabled: true, TableFIPDnat: 18, TableFIPSnat: 51}, slog.New(slog.NewTextHandler(buf, nil)))
 	commitRes := &scrapeResult{
 		st: st, fipROK: true, fipDnatT: 18, fipSnatT: 51,
 		fipDnat: []ofclient.FlowStat{detFlow(18, 7, "203.0.113.7", "", "dst")},
@@ -1156,7 +1156,7 @@ func TestFIPColdStartEmptyInventoryHealthy(t *testing.T) {
 	// scrapeCycle runs one full Collect cycle (scrape + emit — the
 	// empty-inventory warn lives on the emit path) and returns the result.
 	scrapeCycle := func() *scrapeResult {
-		res := e.scrape()
+		res := e.scrape(t.Context())
 		ch := make(chan prometheus.Metric, 256)
 		go func() {
 			e.emitScrape(ch, res)
@@ -1177,7 +1177,7 @@ func TestFIPColdStartEmptyInventoryHealthy(t *testing.T) {
 	if of.allDumpsCount() != 1 {
 		t.Fatalf("scrape 1 must do exactly one all-tables dump, got %d", of.allDumpsCount())
 	}
-	if n := strings.Count(buf.String(), "[warn] per-FIP inventory is empty"); n != 1 {
+	if n := strings.Count(buf.String(), "per-FIP inventory is empty"); n != 1 {
 		t.Fatalf("empty-inventory warn count = %d, want 1 (was unreachable on this path):\n%s", n, buf.String())
 	}
 
@@ -1202,7 +1202,7 @@ func TestFIPColdStartEmptyInventoryHealthy(t *testing.T) {
 			t.Fatalf("suppressed scrape %d: all-tables dump retry storm (%d dumps), want 1", i, of.allDumpsCount())
 		}
 	}
-	if n := strings.Count(buf.String(), "[warn] per-FIP inventory is empty"); n != 1 {
+	if n := strings.Count(buf.String(), "per-FIP inventory is empty"); n != 1 {
 		t.Fatalf("empty-inventory warn must stay once per episode, got %d:\n%s", n, buf.String())
 	}
 
@@ -1219,11 +1219,11 @@ func TestFIPColdStartEmptyInventoryHealthy(t *testing.T) {
 
 	// Re-arm: the suppression is lifted by a non-empty inventory (unit
 	// level — fipNoteInventory; the e2e SB fixture is static).
-	if !e.fipNoInv {
+	if !e.fip.noInv {
 		t.Fatal("empty-inventory scrapes must set the fipNoInv suppression state")
 	}
 	e.fipNoteInventory(&scrapeResult{st: fipTestState(true)})
-	if e.fipNoInv {
+	if e.fip.noInv {
 		t.Fatal("a non-empty inventory must re-arm detection (clear fipNoInv)")
 	}
 	e.fipNoteInventory(&scrapeResult{st: fipTestState(true)})
@@ -1231,13 +1231,13 @@ func TestFIPColdStartEmptyInventoryHealthy(t *testing.T) {
 	empty.FIPs = nil
 	empty.FIPsByLogicalIP = map[string][]int{}
 	empty.FIPsByExternalIP = map[string][]int{}
-	e.fipNoInv = true
+	e.fip.noInv = true
 	e.fipNoteInventory(&scrapeResult{st: empty})
-	if !e.fipNoInv {
+	if !e.fip.noInv {
 		t.Fatal("an empty inventory must keep the suppression")
 	}
 	e.fipNoteInventory(&scrapeResult{})
-	if !e.fipNoInv {
+	if !e.fip.noInv {
 		t.Fatal("a scrape without SB state must keep the suppression")
 	}
 
@@ -1247,7 +1247,7 @@ func TestFIPColdStartEmptyInventoryHealthy(t *testing.T) {
 		detFlow(13, 7, "203.0.113.7", "", "bare"),
 		detFlow(49, 7, "", "10.0.0.5", "bare"),
 	})
-	if e.fipNoInv {
+	if e.fip.noInv {
 		t.Fatal("a successful detection must clear the suppression state")
 	}
 }
@@ -1261,7 +1261,7 @@ func TestFIPOverrideSkipsDetection(t *testing.T) {
 
 	tables, all := fipDetectFixture(13, 18, 49, 51)
 	of.setFlows(tables, all)
-	res := e.scrape()
+	res := e.scrape(t.Context())
 	if !res.fipROK || res.fipDnatT != 13 || res.fipSnatT != 46 {
 		t.Fatalf("override scrape = ok=%v (%d,%d), want true (13,46)", res.fipROK, res.fipDnatT, res.fipSnatT)
 	}
@@ -1281,7 +1281,7 @@ func TestFIPOverrideSkipsDetection(t *testing.T) {
 // families.
 func TestFIPDetectReservedTableCollision(t *testing.T) {
 	var buf bytes.Buffer
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(&buf, "test ", 0))
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(&buf, nil)))
 	st := fipTestState(true)
 	// Votes land on the default reserved pair: unsnat votes table 0 (the
 	// default phy-to-log), undnat votes table 65 (the default log-to-phy).
@@ -1295,7 +1295,7 @@ func TestFIPDetectReservedTableCollision(t *testing.T) {
 	if res.fipROK {
 		t.Fatal("a 0/65 resolution must be rejected as a detection failure")
 	}
-	if e.fipDetected != nil {
+	if e.fip.detected != nil {
 		t.Error("a colliding pair must not enter the detection cache")
 	}
 	if !strings.Contains(buf.String(), "reserved table pair 0/65") {
@@ -1310,7 +1310,7 @@ func TestFIPDetectReservedTableCollision(t *testing.T) {
 
 	// Non-default reserved tables are honored: log-to-phy=60 makes a 60
 	// resolution a failure even though 60 is not 0/65.
-	e2 := New(&config.Config{Chassis: "ch", FIPEnabled: true, TableLogToPhy: 60}, log.New(io.Discard, "", 0))
+	e2 := New(&config.Config{Chassis: "ch", FIPEnabled: true, TableLogToPhy: 60}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	flows2 := []ofclient.FlowStat{
 		detFlow(13, 7, "203.0.113.7", "", "bare"),
 		detFlow(60, 7, "", "10.0.0.5", "bare"),
@@ -1322,7 +1322,7 @@ func TestFIPDetectReservedTableCollision(t *testing.T) {
 	}
 
 	// Sanity: non-reserved tables still resolve with the custom config.
-	e3 := New(&config.Config{Chassis: "ch", FIPEnabled: true, TableLogToPhy: 60}, log.New(io.Discard, "", 0))
+	e3 := New(&config.Config{Chassis: "ch", FIPEnabled: true, TableLogToPhy: 60}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	flows3 := []ofclient.FlowStat{
 		detFlow(65, 7, "203.0.113.7", "", "bare"),
 		detFlow(63, 7, "", "10.0.0.5", "bare"),
@@ -1331,5 +1331,64 @@ func TestFIPDetectReservedTableCollision(t *testing.T) {
 	e3.fipDetect(res3, flows3)
 	if !res3.fipROK || res3.fipDnatT != 65 || res3.fipSnatT != 63 {
 		t.Fatalf("65/63 with log-to-phy=60 must resolve: rok=%v pair=(%d,%d)", res3.fipROK, res3.fipDnatT, res3.fipSnatT)
+	}
+}
+
+func detFlow6(table uint8, meta uint64, dst, src, nat string) ofclient.FlowStat {
+	m := ofclient.OXM{0x80000408: u64b(meta)}
+	if dst != "" {
+		m[0x80003610] = net.ParseIP(dst).To16()
+	}
+	if src != "" {
+		m[0x80003410] = net.ParseIP(src).To16()
+	}
+	f := ofclient.FlowStat{TableID: table, Match: m}
+	switch nat {
+	case "", "none":
+	case "bare":
+		f.HasNAT = true
+	case "src":
+		f.HasNAT, f.NATSrc = true, true
+	case "dst":
+		f.HasNAT, f.NATDst = true, true
+	default:
+		panic("unknown nat spec " + nat)
+	}
+	return f
+}
+
+func TestFIPAutoDetectAndVanishIPv6(t *testing.T) {
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer e.Close()
+	st := fipIPv6TestState()
+
+	flows := []ofclient.FlowStat{
+		detFlow6(13, 7, "2001:db8::7", "", "bare"),
+		detFlow6(18, 7, "2001:db8::7", "", "dst"),
+		detFlow6(49, 7, "", "fd00::5", "bare"),
+		detFlow6(51, 7, "", "fd00::5", "src"),
+	}
+	dnat, snat, out := detectFIPTables(flows, st)
+	if out != fipDetectOK || dnat != 13 || snat != 49 {
+		t.Fatalf("detectFIPTables IPv6 = (%d, %d, %v), want (13, 49, OK)", dnat, snat, out)
+	}
+
+	res := &scrapeResult{st: st, fipROK: true}
+	e.fipDetect(res, flows)
+	if e.fip.detected == nil || (*e.fip.detected)[0] != 13 || (*e.fip.detected)[1] != 49 {
+		t.Fatalf("fip.detected = %v, want [13 49]", e.fip.detected)
+	}
+
+	// Vanish: 3 scrapes with only commit-shaped IPv6 flows drop the cache.
+	vanished := &scrapeResult{
+		st: st, fipROK: true, fipDnatT: 13, fipSnatT: 49,
+		fipDnat: []ofclient.FlowStat{detFlow6(13, 7, "2001:db8::7", "", "dst")},
+		fipSnat: []ofclient.FlowStat{detFlow6(49, 7, "", "fd00::5", "src")},
+	}
+	for i := 0; i < 3; i++ {
+		e.fipNoteMatched(vanished)
+	}
+	if e.fip.detected != nil {
+		t.Fatal("IPv6 commit-shaped flows must not keep cached pair alive")
 	}
 }
