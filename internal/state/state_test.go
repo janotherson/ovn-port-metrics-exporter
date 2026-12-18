@@ -763,8 +763,8 @@ func TestRouterPortOptionsPeerAndIsLocalPortGuards(t *testing.T) {
 	lrp := &Port{UUID: "u-lrp", LogicalPort: "r1-to-sw", Type: "patch", TunnelKey: 1, DPKey: 7}
 	st := &State{
 		Datapaths: map[uint64]*Datapath{
-			5: {TunnelKey: 5, Type: "logical-switch", Name2: "net1"},
-			7: {TunnelKey: 7, Type: "logical-router", Name2: "r1"},
+			5: {TunnelKey: 5, Type: "logical-switch", Name: "net1"},
+			7: {TunnelKey: 7, Type: "logical-router", Name: "r1"},
 		},
 		PortByKey:  map[DPPortKey]*Port{{DPKey: 5, PortKey: 2}: lsp, {DPKey: 7, PortKey: 1}: lrp},
 		PortByName: map[string]*Port{"sw-to-r1": lsp, "r1-to-sw": lrp},

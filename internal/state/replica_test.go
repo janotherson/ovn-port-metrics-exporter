@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -1300,21 +1301,29 @@ func TestLoaderCacheFreshRespectsNBEndpoints(t *testing.T) {
 }
 
 func TestSBMonitorRequestsNoV1Fallback(t *testing.T) {
-	reqsFIP := sbMonitorRequests(true, false)
+	reqsFIP := sbMonitorRequests(true, false, false)
 	if len(reqsFIP[lfTable]) != 1 || !reqsFIP[lfTable][0].NoV1Fallback {
-		t.Fatalf("sbMonitorRequests(true, false)[%s] = %+v, want NoV1Fallback=true", lfTable, reqsFIP[lfTable])
+		t.Fatalf("sbMonitorRequests(true, false, false)[%s] = %+v, want NoV1Fallback=true", lfTable, reqsFIP[lfTable])
 	}
 
-	reqsOmit := sbMonitorRequests(false, true)
+	reqsOmit := sbMonitorRequests(false, true, false)
 	if len(reqsOmit["Port_Binding"]) != 1 || !reqsOmit["Port_Binding"][0].NoV1Fallback {
-		t.Fatalf("sbMonitorRequests(false, true)[Port_Binding] = %+v, want NoV1Fallback=true", reqsOmit["Port_Binding"])
+		t.Fatalf("sbMonitorRequests(false, true, false)[Port_Binding] = %+v, want NoV1Fallback=true", reqsOmit["Port_Binding"])
 	}
 
-	reqsPlain := sbMonitorRequests(false, false)
+	reqsMAC := sbMonitorRequests(false, false, true)
+	if len(reqsMAC["Port_Binding"]) != 1 || !slices.Contains(reqsMAC["Port_Binding"][0].Columns, "mac") {
+		t.Fatalf("sbMonitorRequests(false, false, true)[Port_Binding] = %+v, want mac column included", reqsMAC["Port_Binding"])
+	}
+	if reqsMAC["Port_Binding"][0].NoV1Fallback {
+		t.Fatalf("sbMonitorRequests(false, false, true)[Port_Binding] unexpectedly set NoV1Fallback=true")
+	}
+
+	reqsPlain := sbMonitorRequests(false, false, false)
 	for table, list := range reqsPlain {
 		for _, entry := range list {
 			if entry.NoV1Fallback {
-				t.Fatalf("sbMonitorRequests(false, false)[%s] unexpectedly set NoV1Fallback=true", table)
+				t.Fatalf("sbMonitorRequests(false, false, false)[%s] unexpectedly set NoV1Fallback=true", table)
 			}
 		}
 	}

@@ -29,8 +29,10 @@ type sbReplica struct {
 	// per-FIP mode the full LF copy would cost replica memory and dump
 	// bandwidth for a family nobody reads. Static config (set once at
 	// construction from the loader, which takes it from --traffic.fip).
-	fipEnabled bool
-	omitVIFs   bool
+	fipEnabled  bool
+	omitVIFs    bool
+	needPortMAC bool
+	cms         CMS
 	// immediateFirst skips the initial full-jitter ladder delay on the very
 	// first subscribe attempt (used when select fallback is disabled so cold
 	// start succeeds on the first scrape instead of waiting up to 60s).
@@ -124,6 +126,13 @@ func newSBReplicaWithOpts(ep string, fipEnabled, omitVIFs bool) *sbReplica {
 }
 
 func newSBReplicaEndpoints(endpoints []string, fipEnabled, omitVIFs, immediateFirst bool) *sbReplica {
+	return newSBReplicaEndpointsWithCMS(endpoints, fipEnabled, omitVIFs, false, immediateFirst, nil)
+}
+
+func newSBReplicaEndpointsWithCMS(endpoints []string, fipEnabled, omitVIFs, needPortMAC, immediateFirst bool, cms CMS) *sbReplica {
+	if cms == nil {
+		cms = cmsNone{}
+	}
 	eps := slices.Clone(endpoints)
 	ep := ""
 	if len(eps) > 0 {
@@ -135,6 +144,8 @@ func newSBReplicaEndpoints(endpoints []string, fipEnabled, omitVIFs, immediateFi
 		cli:            ovsdbclient.NewClient(ep),
 		fipEnabled:     fipEnabled,
 		omitVIFs:       omitVIFs,
+		needPortMAC:    needPortMAC,
+		cms:            cms,
 		immediateFirst: immediateFirst,
 		rows:           map[string]map[string]ovsdbclient.Row{},
 		seededCh:       make(chan struct{}),
@@ -267,7 +278,7 @@ func (r *sbReplica) Snapshot() (*State, bool) {
 	if buildHook != nil {
 		buildHook(r)
 	}
-	st, err := buildSBState(res)
+	st, err := buildSBStateWithCMS(res, r.cms)
 	if err != nil {
 		return nil, false
 	}
@@ -805,7 +816,7 @@ func (r *sbReplica) run(logger *log.Logger) {
 			case <-time.After(fullJitter(ladderWindow(fails, r.ladderScale))):
 			}
 		}
-		reqs := sbMonitorRequests(r.fipEnabled, r.omitVIFs)
+		reqs := sbMonitorRequests(r.fipEnabled, r.omitVIFs, r.needPortMAC)
 		r.mu.Lock()
 		select {
 		case <-r.stopCh:

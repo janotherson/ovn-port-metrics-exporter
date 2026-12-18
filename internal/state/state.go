@@ -158,6 +158,40 @@ type State struct {
 	// InternalIfaces lists non-VIF interfaces (tunnels, patch pairs,
 	// internal bridge devices, physical NICs) with their OVSDB stats.
 	InternalIfaces []InternalIface
+
+	cms CMS
+}
+
+// CMS returns the configured CMS adapter, defaulting to native OVN ("none")
+// when s or its adapter is nil.
+func (s *State) CMS() CMS {
+	if s == nil || s.cms == nil {
+		return cmsNone{}
+	}
+	return s.cms
+}
+
+// SetCMS configures the CMS adapter for this State. A nil adapter selects
+// native OVN ("none").
+func (s *State) SetCMS(cms CMS) {
+	if s == nil {
+		return
+	}
+	if cms == nil {
+		s.cms = cmsNone{}
+		return
+	}
+	s.cms = cms
+}
+
+// DisplayName returns the datapath's human-readable name via s.CMS().
+func (s *State) DisplayName(dp *Datapath) string {
+	return s.CMS().DatapathDisplayName(dp)
+}
+
+// PortAddresses returns the IP addresses or CIDRs of p via s.CMS().
+func (s *State) PortAddresses(p *Port) []string {
+	return s.CMS().PortAddresses(p)
 }
 
 // ParseEndpoints splits a comma-separated OVSDB endpoint list
@@ -323,15 +357,16 @@ func lfMonitorWhere() []any {
 // datapath kind is inferred from external_ids instead (see datapathType),
 // which northd has always stamped in every supported version.
 func sbTables(fipEnabled bool) map[string]map[string]any {
-	return sbTablesWithOpts(fipEnabled, false)
+	return sbTablesWithOpts(fipEnabled, false, false)
 }
 
-func sbTablesWithOpts(fipEnabled, omitVIFs bool) map[string]map[string]any {
+func sbTablesWithOpts(fipEnabled, omitVIFs, needPortMAC bool) map[string]map[string]any {
 	pbCols := []string{"_uuid", "tunnel_key", "logical_port", "type", "datapath", "chassis", "external_ids", "options"}
-	if fipEnabled {
+	if fipEnabled || needPortMAC {
 		// The addresses column is NB-only; the SB Port_Binding column is
-		// "mac" (same "mac ip1 ip2..." string set). Only needed for FIP
-		// internal-IP -> port attribution.
+		// "mac" (same "mac ip1 ip2..." string set). Needed for FIP
+		// internal-IP -> port attribution and for native OVN (--cms=none)
+		// VM port addresses when --vm-ports.enabled=true.
 		pbCols = append(pbCols, "mac")
 	}
 	pbWhere := []any{}
@@ -366,9 +401,9 @@ func sbTablesWithOpts(fipEnabled, omitVIFs bool) map[string]map[string]any {
 // monitor requests for the same table. Tables with server-side Where filters
 // set NoV1Fallback: true so a v1-only server cannot silently drop Where and
 // stream the unfiltered Logical_Flow or VIF tables.
-func sbMonitorRequests(fipEnabled, omitVIFs bool) map[string][]ovsdbclient.MonitorTableRequest {
+func sbMonitorRequests(fipEnabled, omitVIFs, needPortMAC bool) map[string][]ovsdbclient.MonitorTableRequest {
 	pbCols := []string{"_uuid", "tunnel_key", "logical_port", "type", "datapath", "chassis", "external_ids", "options"}
-	if fipEnabled {
+	if fipEnabled || needPortMAC {
 		pbCols = append(pbCols, "mac")
 	}
 	pbReq := ovsdbclient.MonitorTableRequest{Columns: pbCols}
@@ -394,6 +429,13 @@ func sbMonitorRequests(fipEnabled, omitVIFs bool) map[string][]ovsdbclient.Monit
 // buildSBState builds the indexed State from raw SB table rows (shared by
 // the one-shot select path and the monitor replica).
 func buildSBState(res map[string][]ovsdbclient.Row) (*State, error) {
+	return buildSBStateWithCMS(res, nil)
+}
+
+func buildSBStateWithCMS(res map[string][]ovsdbclient.Row, cms CMS) (*State, error) {
+	if cms == nil {
+		cms = cmsNone{}
+	}
 	st := &State{
 		Datapaths:         map[uint64]*Datapath{},
 		PortByUUID:        map[string]*Port{},
@@ -409,6 +451,7 @@ func buildSBState(res map[string][]ovsdbclient.Row) (*State, error) {
 		FIPsByExternalIP:  map[string][]int{},
 		PortsByIP:         map[string][]string{},
 		RouterSwitchDPs:   map[uint64]map[uint64]bool{},
+		cms:               cms,
 	}
 	dpByUUID := map[string]*Datapath{}
 
@@ -576,17 +619,17 @@ func (s *State) sortPortsByIP() {
 // them the per-FIP inventory): matching the monitor path, which subscribes
 // to Logical_Flow only when the mode is enabled (see newSBReplica).
 func loadSB(ctx context.Context, cli *ovsdbclient.Client, sbEndpoints, nbEndpoints []string, fipEnabled bool) (*State, error) {
-	return loadSBWithOpts(ctx, cli, sbEndpoints, nbEndpoints, fipEnabled, false)
+	return loadSBWithOpts(ctx, cli, sbEndpoints, nbEndpoints, fipEnabled, false, false, nil)
 }
 
-func loadSBWithOpts(ctx context.Context, cli *ovsdbclient.Client, sbEndpoints, nbEndpoints []string, fipEnabled, omitVIFs bool) (*State, error) {
+func loadSBWithOpts(ctx context.Context, cli *ovsdbclient.Client, sbEndpoints, nbEndpoints []string, fipEnabled, omitVIFs, needPortMAC bool, cms CMS) (*State, error) {
 	var res map[string][]ovsdbclient.Row
 	var err error
 	if cli != nil {
-		res, err = cli.SelectMultiContext(ctx, "OVN_Southbound", sbTablesWithOpts(fipEnabled, omitVIFs))
+		res, err = cli.SelectMultiContext(ctx, "OVN_Southbound", sbTablesWithOpts(fipEnabled, omitVIFs, needPortMAC))
 	} else {
 		_, res, err = tryEndpoints(ctx, sbEndpoints, func(ep string) (map[string][]ovsdbclient.Row, error) {
-			return ovsdbclient.SelectMultiContext(ctx, ep, "OVN_Southbound", sbTablesWithOpts(fipEnabled, omitVIFs))
+			return ovsdbclient.SelectMultiContext(ctx, ep, "OVN_Southbound", sbTablesWithOpts(fipEnabled, omitVIFs, needPortMAC))
 		}, nil)
 	}
 	if err != nil {
@@ -602,7 +645,7 @@ func loadSBWithOpts(ctx context.Context, cli *ovsdbclient.Client, sbEndpoints, n
 		// OVN from a network issue.
 		return nil, &stageError{stage: "sb", err: fmt.Errorf("ovn sb: %w%s", err, sbSchemaHint(ctx, sbEndpoints, err))}
 	}
-	st, err := buildSBState(res)
+	st, err := buildSBStateWithCMS(res, cms)
 	if err != nil {
 		return nil, &stageError{stage: "sb", err: fmt.Errorf("ovn sb: %w", err)}
 	}
@@ -823,47 +866,13 @@ func (s *State) RouterPort(dpKey uint64, portKey uint32) (port *Port, dp *Datapa
 				name = PeerName(port.LogicalPort)
 			}
 		}
-		return port, dp, "egress", DisplayName(dp), name, true
+		return port, dp, "egress", s.DisplayName(dp), name, true
 	case "logical-switch":
-		// Ingress: join LSP -> peer LRP.
-		// 1) NB options:router-port (if NB enabled);
-		// 2) neutron naming convention: join LSP is named with the LRP
-		//    UUID (e.g. LSP "00000001-..." <-> LRP "lrp-00000001-...");
-		// 3) neutron:device_id (router UUID) == LR Datapath_Binding
-		//    external_ids:name -> router-level attribution.
-		lrpName, found := s.lspRouterPort[port.LogicalPort]
-		if !found {
-			if peer := port.Options["peer"]; peer != "" {
-				if cand := s.PortByName[peer]; cand != nil {
-					lrpName, found = cand.LogicalPort, true
-				}
-			}
-		}
-		if !found {
-			if cand := s.PortByName["lrp-"+port.LogicalPort]; cand != nil {
-				lrpName, found = cand.LogicalPort, true
-			}
-		}
-		if !found {
-			devID := port.ExternalIDs["neutron:device_id"]
-			if devID != "" {
-				for _, cdp := range s.Datapaths {
-					if cdp.Type == "logical-router" && cdp.Name == devID {
-						return port, dp, "ingress", DisplayName(cdp), "", true
-					}
-				}
-			}
+		lrpName, lrDP, found := s.CMS().ResolvePeerLRP(port, s)
+		if !found || lrDP == nil {
 			return nil, dp, "", "", "", false
 		}
-		lrpPB := s.PortByName[lrpName]
-		if lrpPB == nil {
-			return nil, dp, "", "", "", false
-		}
-		lrDP := s.Datapaths[lrpPB.DPKey]
-		if lrDP == nil || lrDP.Type != "logical-router" {
-			return nil, dp, "", "", "", false
-		}
-		return port, dp, "ingress", DisplayName(lrDP), lrpName, true
+		return port, dp, "ingress", s.DisplayName(lrDP), lrpName, true
 	}
 	return nil, dp, "", "", "", false
 }
@@ -894,48 +903,29 @@ func (s *State) VIFPortByName(name string) (*Port, *Datapath, bool) {
 	return p, dp, true
 }
 
-// PortAddresses returns the IP networks of a logical port in order of the
-// space-separated neutron:cidrs external_ids entry (neutron keeps the list
-// space-joined in one string). Stable order, duplicates removed.
+// PortAddresses returns the IP networks of a logical port via the OpenStack
+// neutron:cidrs convention.
+//
+// Deprecated: use (*State).PortAddresses or CMS.PortAddresses so the
+// configured --cms profile is respected. Retained temporarily for callers
+// migrating in v0.6.0.
 func PortAddresses(p *Port) []string {
-	raw := p.ExternalIDs["neutron:cidrs"]
-	if raw == "" {
-		return nil
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, f := range strings.Fields(raw) {
-		if !seen[f] {
-			seen[f] = true
-			out = append(out, f)
-		}
-	}
-	return out
+	return cmsOpenStack{}.PortAddresses(p)
 }
 
 func (s *State) computeRouterSwitches(routerDPKey uint64) map[uint64]bool {
 	var out map[uint64]bool
+	cms := s.CMS()
 	for _, p := range s.PortByDP[routerDPKey] {
-		lp := p
-		if lp.Type == "chassisredirect" {
-			if peer := s.PortByName[PeerName(lp.LogicalPort)]; peer != nil {
-				lp = peer
-			}
+		q, ok := cms.ResolvePeerLSP(p, s)
+		if !ok || q == nil {
+			continue
 		}
-		for _, cand := range []string{lp.Options["peer"], strings.TrimPrefix(lp.LogicalPort, "lrp-")} {
-			if cand == "" {
-				continue
+		if dp := s.Datapaths[q.DPKey]; dp != nil && dp.Type == "logical-switch" {
+			if out == nil {
+				out = map[uint64]bool{}
 			}
-			q := s.PortByName[cand]
-			if q == nil {
-				continue
-			}
-			if dp := s.Datapaths[q.DPKey]; dp != nil && dp.Type == "logical-switch" {
-				if out == nil {
-					out = map[uint64]bool{}
-				}
-				out[q.DPKey] = true
-			}
+			out[q.DPKey] = true
 		}
 	}
 	return out
@@ -967,72 +957,15 @@ func (s *State) FIPPortCandidates(fip FIP) []*Port {
 	return out
 }
 
-// RouterPortAddresses returns the IP networks of a router port (LRP) side.
-// SB-only: neutron mirrors NB Logical_Router_Port.networks into neutron:cidrs
-// of the switch-side patch Port_Binding (the LSP; verified in OVN 26.03: all
-// patch<->LRP pairs match exactly). The router-side patch port (name
-// "lrp-<LSP uuid>") itself carries no cidrs, so the peer is resolved via the
-// neutron naming convention and OVN 26.03 options:peer. Chassisredirect
-// ports first resolve to the plain patch port of the same LRP.
+// RouterPortAddresses returns the IP networks of a router port (LRP) side
+// resolved via s.CMS().
 func (s *State) RouterPortAddresses(p *Port) []string {
-	if p.Type == "chassisredirect" {
-		if peer, ok := s.PortByName[PeerName(p.LogicalPort)]; ok {
-			p = peer
-		}
-	}
-	// Switch-side patch port candidates: LSP uuid from the lrp- naming
-	// convention (no-op for the LSP-side port itself) and options:peer.
-	for _, name := range []string{strings.TrimPrefix(p.LogicalPort, "lrp-"), p.Options["peer"]} {
-		if name == "" {
-			continue
-		}
-		if q, ok := s.PortByName[name]; ok {
-			if addrs := PortAddresses(q); len(addrs) > 0 {
-				return addrs
-			}
-		}
-	}
-	return PortAddresses(p)
+	return s.CMS().RouterPortAddresses(p, s)
 }
 
-// RouterPortNetwork resolves the neutron network label of a router port the
-// same way emitVMInfo labels VM ports: via DisplayName of the logical-switch
-// datapath (SB Datapath_Binding name2 = NB LS
-// external_ids["neutron:network_name"], per en-datapath-logical-switch.c).
-// The LRP's own neutron:network_name external id is NOT joinable with the
-// VM-side label (live check: LRP ext-ids are all "neutron-<uuid>" while LS
-// name2 values are "<name>-<uuid_nodashes>", disjoint uuid sets), so it is
-// used only as a fallback when the peer switch cannot be resolved.
+// RouterPortNetwork resolves the network label of a router port via s.CMS().
 func (s *State) RouterPortNetwork(p *Port) string {
-	// Ingress-side join LSPs already live on the switch datapath.
-	if dp := s.Datapaths[p.DPKey]; dp != nil && dp.Type == "logical-switch" {
-		return DisplayName(dp)
-	}
-	// chassisredirect ports have no peer of their own: the plain patch port
-	// of the same LRP carries the switch-facing side.
-	if p.Type == "chassisredirect" {
-		peer, ok := s.PortByName[PeerName(p.LogicalPort)]
-		if !ok {
-			return p.ExternalIDs["neutron:network_name"]
-		}
-		p = peer
-	}
-	// Switch-side port candidates: neutron naming convention (LRP
-	// "lrp-<lsp>" <-> LSP "<lsp>", same pattern as RouterPortAddresses)
-	// and NB options:peer.
-	for _, name := range []string{strings.TrimPrefix(p.LogicalPort, "lrp-"), p.Options["peer"]} {
-		if name == "" {
-			continue
-		}
-		q, ok := s.PortByName[name]
-		if !ok {
-			continue
-		}
-		if dp := s.Datapaths[q.DPKey]; dp != nil && dp.Type == "logical-switch" {
-			return DisplayName(dp)
-		}
-	}
-	return p.ExternalIDs["neutron:network_name"]
+	return s.CMS().RouterPortNetwork(p, s)
 }
 
 // PeerName returns the plain logical-port name of a chassisredirect port
@@ -1088,11 +1021,12 @@ func (s *State) VirtualPortChassis(p *Port) string {
 }
 
 // DisplayName returns the human-readable datapath name (name2 preferred).
+//
+// Deprecated: use (*State).DisplayName or CMS.DatapathDisplayName so the
+// configured --cms profile is respected. Retained temporarily for callers
+// migrating in v0.6.0.
 func DisplayName(dp *Datapath) string {
-	if dp.Name2 != "" {
-		return dp.Name2
-	}
-	return dp.Name
+	return cmsOpenStack{}.DatapathDisplayName(dp)
 }
 
 // PortsDebug exposes port index contents for debugging tools.
@@ -1133,6 +1067,12 @@ type Loader struct {
 	// OmitVIFs filters Port_Binding server-side with ["type", "!=", ""] when
 	// VM ports, FIP, and OpenFlow port-stats are all disabled.
 	OmitVIFs bool
+	// NeedPortMAC requests the SB Port_Binding "mac" column even when
+	// FIPEnabled is false (e.g. --cms=none with --vm-ports.enabled=true).
+	NeedPortMAC bool
+	// CMS selects the CMS metadata adapter profile (defaults to native OVN
+	// "none" when nil).
+	CMS CMS
 	// SelectFallback controls whether LoadSBContext falls back to full OVSDB
 	// select queries when MonitorEnabled is true and the monitor replica is
 	// not yet seeded or is reconnecting. Default in NewLoaderWithLogger is
@@ -1193,6 +1133,13 @@ type Loader struct {
 // fallbacks to the logger.
 func NewLoaderWithLogger(sbTTL time.Duration, logger *log.Logger) *Loader {
 	return &Loader{SBTTL: sbTTL, Logger: logger, SelectFallback: true}
+}
+
+func (l *Loader) effectiveCMS() CMS {
+	if l != nil && l.CMS != nil {
+		return l.CMS
+	}
+	return cmsNone{}
 }
 
 // orderCandidates returns the endpoint list to try: the last good endpoint
@@ -1500,7 +1447,7 @@ func (l *Loader) LoadSBContext(ctx context.Context, sbEndpoints, nbEndpoints []s
 			}
 		}
 		idx++
-		st, err := loadSBWithOpts(attemptCtx, l.sbClient(ep), []string{ep}, nbCandidates, l.FIPEnabled, l.OmitVIFs)
+		st, err := loadSBWithOpts(attemptCtx, l.sbClient(ep), []string{ep}, nbCandidates, l.FIPEnabled, l.OmitVIFs, l.NeedPortMAC, l.effectiveCMS())
 		if cancel != nil {
 			cancel()
 		}
@@ -1672,7 +1619,7 @@ func (l *Loader) ensureReplicaEndpoints(endpoints []string, immediateFirst bool)
 		r.setEndpoints(endpoints)
 		return r
 	}
-	r := newSBReplicaEndpoints(endpoints, l.FIPEnabled, l.OmitVIFs, immediateFirst)
+	r := newSBReplicaEndpointsWithCMS(endpoints, l.FIPEnabled, l.OmitVIFs, l.NeedPortMAC, immediateFirst, l.effectiveCMS())
 	l.replica = r
 	l.mu.Unlock()
 	go r.run(l.Logger)
@@ -1701,7 +1648,7 @@ func (l *Loader) ensureReplica(win string) {
 		l.mu.Unlock()
 		return
 	}
-	r := newSBReplicaWithOpts(win, l.FIPEnabled, l.OmitVIFs)
+	r := newSBReplicaEndpointsWithCMS([]string{win}, l.FIPEnabled, l.OmitVIFs, l.NeedPortMAC, false, l.effectiveCMS())
 	l.replica = r
 	l.mu.Unlock()
 	go r.run(l.Logger)

@@ -22,6 +22,7 @@ type Config struct {
 	OvnNB       string // OVSDB endpoint for OVN NB: unix:<path> or tcp:<host>:<port>
 	Bridge      string
 	Chassis     string // override; empty = Open_vSwitch external_ids:system-id
+	CMS         string // CMS adapter profile: "none" (default) or "openstack"
 	LogLevel    string
 
 	// Section toggles.
@@ -126,6 +127,8 @@ func Parse(argv []string) (*Config, error) {
 		"integration bridge name")
 	fs.StringVar(&c.Chassis, "chassis", envOr("ORE_CHASSIS", ""),
 		"chassis label override; empty = OVS system-id")
+	fs.StringVar(&c.CMS, "cms", envOr("ORE_CMS", "none"),
+		"CMS metadata adapter profile: \"none\" (default, native OVN only) or \"openstack\" (Neutron/Nova/Octavia)")
 	fs.StringVar(&c.LogLevel, "log.level", envOr("ORE_LOG_LEVEL", "info"),
 		"log level (debug enables per-scrape verbose logging; info is the "+
 			"only other level - warn/error conditions are always logged)")
@@ -156,14 +159,13 @@ func Parse(argv []string) (*Config, error) {
 			"--of.table.fip-snat. Labels project/port_name/entry_kind are "+
 			"EMPTY on non-OpenStack OVN landscapes")
 	fs.BoolVar(&c.TrafficChassisRollup, "traffic.chassis-rollup",
-		envBool("ORE_TRAFFIC_CHASSIS_ROLLUP", true),
+		envBool("ORE_TRAFFIC_CHASSIS_ROLLUP", false),
 		"emit the per-chassis network and router traffic rollup families "+
-			"(ovn_network_traffic_* of both kinds, and ovn_traffic_*{kind=\"router\"}); "+
-			"with the gate off only the ovn_traffic_*{kind=\"vm\"} chassis totals stay "+
-			"(and only when --vm-ports.enabled=true). Every chassis reports a series "+
+			"(ovn_network_traffic_* of both kinds, and ovn_router_traffic_*); "+
+			"with the gate off only ovn_chassis_vm_traffic_* stays "+
+			"(when --vm-ports.enabled=true). Every chassis reports a series "+
 			"for every network/router it observes, so on a large fleet these families "+
-			"dominate ingestion; disable when the fleet-level panels read the same "+
-			"aggregation from recording rules")
+			"dominate ingestion; opt in when not using recording rules")
 	fs.BoolVar(&c.OfPortStatsEnabled, "of.port-stats.enabled",
 		envBool("ORE_OF_PORT_STATS_ENABLED", true),
 		"collect per-interface OpenFlow port statistics (OFPST_PORT: "+
@@ -295,6 +297,11 @@ func Parse(argv []string) (*Config, error) {
 	}
 	if c.MetricsPath == "/healthz" {
 		return nil, fmt.Errorf("invalid --web.metrics-path %q: /healthz is reserved for the health check endpoint", c.MetricsPath)
+	}
+	switch c.CMS {
+	case "none", "openstack":
+	default:
+		return nil, fmt.Errorf("invalid --cms %q: must be \"none\" or \"openstack\"", c.CMS)
 	}
 	c.LogLevel = strings.ToLower(strings.TrimSpace(c.LogLevel))
 	switch c.LogLevel {

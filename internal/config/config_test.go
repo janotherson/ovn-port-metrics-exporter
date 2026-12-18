@@ -187,15 +187,15 @@ func TestParseTrafficFIPFlagAndEnv(t *testing.T) {
 }
 
 // TestParseTrafficChassisRollupDefault pins that the rollup gate defaults
-// to true when the flag is absent.
+// to false when the flag is absent (opt-in in v0.6.0).
 func TestParseTrafficChassisRollupDefault(t *testing.T) {
 	t.Setenv("ORE_TRAFFIC_CHASSIS_ROLLUP", "")
 	c, err := Parse([]string{})
 	if err != nil {
 		t.Fatalf("Parse with no args: %v", err)
 	}
-	if !c.TrafficChassisRollup {
-		t.Fatal("default TrafficChassisRollup = false, want true")
+	if c.TrafficChassisRollup {
+		t.Fatal("default TrafficChassisRollup = true, want false")
 	}
 }
 
@@ -204,7 +204,15 @@ func TestParseTrafficChassisRollupDefault(t *testing.T) {
 // behavior on garbage env values: envBool falls back to the flag default).
 func TestParseTrafficChassisRollupFlagAndEnv(t *testing.T) {
 	t.Setenv("ORE_TRAFFIC_CHASSIS_ROLLUP", "")
-	c, err := Parse([]string{"--traffic.chassis-rollup=false"})
+	c, err := Parse([]string{"--traffic.chassis-rollup=true"})
+	if err != nil {
+		t.Fatalf("Parse(--traffic.chassis-rollup=true): %v", err)
+	}
+	if !c.TrafficChassisRollup {
+		t.Fatal("TrafficChassisRollup = false, want true from flag")
+	}
+
+	c, err = Parse([]string{"--traffic.chassis-rollup=false"})
 	if err != nil {
 		t.Fatalf("Parse(--traffic.chassis-rollup=false): %v", err)
 	}
@@ -230,15 +238,15 @@ func TestParseTrafficChassisRollupFlagAndEnv(t *testing.T) {
 		t.Fatal("TrafficChassisRollup = false, want true from env")
 	}
 
-	// Garbage env value warns and falls back to the flag default (true),
+	// Garbage env value warns and falls back to the flag default (false),
 	// matching envBool semantics for every other boolean.
 	t.Setenv("ORE_TRAFFIC_CHASSIS_ROLLUP", "bogus")
 	c, err = Parse([]string{})
 	if err != nil {
 		t.Fatalf("Parse with env=bogus: %v", err)
 	}
-	if !c.TrafficChassisRollup {
-		t.Fatal("TrafficChassisRollup = false, want the default true on garbage env")
+	if c.TrafficChassisRollup {
+		t.Fatal("TrafficChassisRollup = true, want the default false on garbage env")
 	}
 
 	// Canonical spellings accepted by envBool.
@@ -267,6 +275,56 @@ func TestParseTrafficChassisRollupFlagAndEnv(t *testing.T) {
 	}
 	if !c.TrafficChassisRollup {
 		t.Fatal("TrafficChassisRollup = false, want flag=true to override env=0")
+	}
+}
+
+func TestParseCMSDefaultAcceptedRejectedAndEnv(t *testing.T) {
+	t.Setenv("ORE_CMS", "")
+	c, err := Parse([]string{})
+	if err != nil {
+		t.Fatalf("Parse default: %v", err)
+	}
+	if c.CMS != "none" {
+		t.Fatalf("default CMS = %q, want %q", c.CMS, "none")
+	}
+
+	for _, want := range []string{"none", "openstack"} {
+		c, err := Parse([]string{"--cms=" + want})
+		if err != nil {
+			t.Fatalf("Parse(--cms=%s): %v", want, err)
+		}
+		if c.CMS != want {
+			t.Fatalf("CMS = %q, want %q", c.CMS, want)
+		}
+	}
+
+	for _, bad := range []string{"auto", "OPENSTACK", "None", "", "kubernetes", "bogus"} {
+		if _, err := Parse([]string{"--cms=" + bad}); err == nil || !strings.Contains(err.Error(), "invalid --cms") {
+			t.Fatalf("Parse(--cms=%q): err = %v, want invalid --cms error", bad, err)
+		}
+	}
+
+	t.Setenv("ORE_CMS", "openstack")
+	c, err = Parse([]string{})
+	if err != nil {
+		t.Fatalf("Parse with ORE_CMS=openstack: %v", err)
+	}
+	if c.CMS != "openstack" {
+		t.Fatalf("CMS = %q, want openstack from env", c.CMS)
+	}
+
+	// Explicit flag overrides env.
+	c, err = Parse([]string{"--cms=none"})
+	if err != nil {
+		t.Fatalf("Parse(--cms=none) overriding env: %v", err)
+	}
+	if c.CMS != "none" {
+		t.Fatalf("CMS = %q, want none from flag override", c.CMS)
+	}
+
+	t.Setenv("ORE_CMS", "auto")
+	if _, err := Parse([]string{}); err == nil || !strings.Contains(err.Error(), "invalid --cms") {
+		t.Fatalf("Parse with invalid ORE_CMS=auto: err = %v, want invalid --cms error", err)
 	}
 }
 

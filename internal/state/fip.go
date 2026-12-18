@@ -300,7 +300,7 @@ func (st *State) buildFIPs(lfRows []ovsdbclient.Row, dpByUUID map[string]*Datapa
 		}
 		fips = append(fips, FIP{
 			RouterDPKey: dp.TunnelKey,
-			RouterName:  DisplayName(dp),
+			RouterName:  st.DisplayName(dp),
 			ExternalIP:  k.fip,
 			LogicalIP:   k.internal,
 		})

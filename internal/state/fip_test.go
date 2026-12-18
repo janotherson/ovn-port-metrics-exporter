@@ -420,9 +420,21 @@ func TestSBTablesFIPGate(t *testing.T) {
 		t.Fatalf("sbTables(false) Port_Binding must omit mac column: %v", pbColsOff)
 	}
 	// omitVIFs filters Port_Binding server-side with type != "" when FIP is off.
-	noVIF := sbTablesWithOpts(false, true)
+	noVIF := sbTablesWithOpts(false, true, false)
 	if w, ok := noVIF["Port_Binding"]["where"].([]any); !ok || len(w) != 1 {
-		t.Fatalf("sbTablesWithOpts(false, true) Port_Binding where = %v, want 1 type!=\"\" clause", noVIF["Port_Binding"]["where"])
+		t.Fatalf("sbTablesWithOpts(false, true, false) Port_Binding where = %v, want 1 type!=\"\" clause", noVIF["Port_Binding"]["where"])
+	}
+
+	// NeedPortMAC adds mac on Port_Binding even when FIP is disabled.
+	withMAC := sbTablesWithOpts(false, false, true)
+	pbColsMAC := withMAC["Port_Binding"]["columns"].([]string)
+	if !slices.Contains(pbColsMAC, "mac") {
+		t.Fatalf("sbTablesWithOpts(false, false, true) Port_Binding must include mac column: %v", pbColsMAC)
+	}
+	for _, op := range withMAC {
+		if table, _ := op["table"].(string); table == lfTable {
+			t.Fatalf("sbTablesWithOpts(false, false, true) must not carry a Logical_Flow op: %v", op)
+		}
 	}
 
 	on := sbTables(true)
