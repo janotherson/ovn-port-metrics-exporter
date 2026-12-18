@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -s -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt -s:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Lint (golangci-lint)
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+
+      - name: Test (race)
+        run: go test -race -count=1 ./...
+
+      - name: Build Linux binaries
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/ovn-port-metrics-exporter .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/loaddebug ./cmd/loaddebug
+          rm -f /tmp/ovn-port-metrics-exporter /tmp/loaddebug
+
+      - name: Check SPDX license headers
+        run: |
+          missing=0
+          for f in $(git ls-files '*.go'); do
+            if ! head -n 15 "$f" | grep -q 'SPDX-License-Identifier: Apache-2.0'; then
+              echo "Missing SPDX header: $f"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Check for private/internal leakage
+        run: |
+          python3 - <<'PY'
+          import re, subprocess
+          files = [f for f in subprocess.check_output(["git", "ls-files"], text=True).splitlines() if f != ".github/workflows/ci.yml"]
+          pats = [
+              re.compile(r'[\u0400-\u04FF]+'),
+              re.compile(r'closed-environment|corporate\s+CA|<internal-|Internal Dockerfile', re.IGNORECASE),
+              re.compile(r'\b(?:172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+\b'),
+          ]
+          hits = 0
+          for f in files:
+              with open(f, "r", encoding="utf-8", errors="ignore") as fh:
+                  for i, line in enumerate(fh, 1):
+                      for p in pats:
+                          if p.search(line):
+                              print(f"LEAK {f}:{i}: {line.strip()}")
+                              hits += 1
+          if hits:
+              raise SystemExit(1)
+          print(f"Leak check clean across {len(files)} files.")
+          PY

@@ -1,0 +1,363 @@
+# Architecture: how the exporter extracts data
+
+This document describes the data path of `ovn-port-metrics-exporter`: where
+the counters come from, how they are attributed to logical ports, and where
+the enrichment metadata lives. The empirical OpenFlow layout behind it is
+recorded separately in [flow-map.md](flow-map.md).
+
+## Layer 1 — traffic: OpenFlow stats from `br-int`
+
+The exporter does not shell out to `ovs-ofctl`; it ships its own minimal
+OpenFlow 1.3 client (`internal/ofclient`). It connects to the bridge
+management unix socket `<rundir>/<bridge>.mgmt` (the socket `ovs-vswitchd`
+keeps for controllers), negotiates OpenFlow 1.3 against switches greeting with
+version `>= 0x04` (e.g. OVS 3.7 proactive `0x06` / OF 1.5, checking
+`OFPHET_VERSIONBITMAP` bit 4 when present), and issues `OFPST_FLOW` dumps of two tables
+(table numbers default to OVN 24.03/26.03 — 65 and 0 — and are configurable); with
+`--traffic.fip` two more router-pipeline tables are dumped per scrape
+(see the FIP section below):
+
+| Table | Contents | Classification |
+|---|---|---|
+| **65** (`OFTABLE_LOG_TO_PHY`) | delivery of packets from the logical topology into the physical one | Flows whose action list contains **NXAST_CLONE** (vendor `0x00002320`, sub-action 42) are **router** flows: the clone jump carries the router-port resolution (`metadata` = logical datapath tunnel key, `reg15` = logical port key). Datapath = logical router → router port **egress** (the LRP itself, or its `cr-` redirect port); datapath = logical switch (join LSP) → **ingress** on the peer LRP. Flows **without clone** deliver traffic to a VM. |
+| **0** (`OFTABLE_PHY_TO_LOG`) | reception of packets from the physical side | `in_port=<ofport>` priority 100 with no VLAN/conjunction match = **egress of the local VM VIF** (`ofport → iface-id → Port_Binding`). |
+
+From every flow the exporter takes `n_packets` / `n_bytes`, the match keys
+(`metadata`, `reg15`, `in_port`) and the effective output ofport.
+
+Important nuance: a plain-output flow in table 65 counts as VM **ingress**
+only when the output ofport is the **local tap** of that VIF
+(`Interface.external_ids:iface-id == Port_Binding.logical_port`, check
+`deliversLocally` in the collector). An output to a tunnel ofport is a
+remote delivery and must not be counted — otherwise a cross-chassis path
+would be double-counted.
+
+## Layer 2 — metadata: OVN SB and the local OVS DB
+
+`internal/ovsdbclient` is a minimal RFC 7047 JSON-RPC client (`SelectMulti`,
+`MonitorCond`, no third-party OVSDB libraries). `internal/state` assembles a snapshot
+through the `Loader`:
+
+- **OVN SB** (`tcp://…`): the endpoint list is auto-discovered from the local
+  OVS DB (`Open_vSwitch.external_ids:ovn-remote`) and enables HA failover:
+  the order is shuffled once per process (default
+  `--ovn.sb-endpoint-order=random`); an endpoint that disappears from the
+  advertised lists and returns draws a fresh rank, the last good one is
+  sticky, failed endpoints cool down before being retried. Tables: `Datapath_Binding`,
+  `Port_Binding`, `Chassis`, `Encap` (and `Logical_Flow` when `--traffic.fip` is
+  enabled). This
+  yields logical port names, routers, LRP addresses (neutron mirrors NB
+  `Logical_Router_Port.networks` into `neutron:cidrs` on the switch-side
+  patch binding — SB-only address resolution), VM owner
+  (`neutron:device_id`), and — gated by `--traffic.fip` — the floating-IP
+  inventory. Port locality (`IsLocalPort`) matches the binding's chassis
+  or `options:requested-chassis` against the local `system-id`. NB is
+  optional and disabled by default (setting `--ovn.nb-endpoint` bypasses
+  the SB monitor replica / `--cache.sb-monitor` and `--cache.sb-select-fallback`,
+  using periodic `select` queries under `--cache.sb-ttl` to join the NB
+  `Logical_Switch_Port` router-port map).
+- **Local OVS DB** (`<rundir>/db.sock`): the `iface-id ↔ ofport` mapping
+  that ties flow ofports back to logical ports, plus the local chassis
+  identity (`external_ids:system-id`).
+- **TTL cache (default 30s) & conditional monitor**: the SB snapshot is
+  reused between scrapes (`--cache.sb-ttl`, 0 disables caching). When enabled
+  (default), an SB `monitor_cond_since` (`update3`) replica
+  (`--cache.sb-monitor`, falling back to `monitor_cond` — and to RFC 7047 v1
+  `monitor` only when no server-side `where` filters are active, as
+  `NoV1Fallback` blocks v1 fallback for `--traffic.fip` and VIF omission) keeps
+  the SB state continuously up to date and resumes across
+  disconnects via `last_txn_id` delta. With `--cache.sb-select-fallback=false`
+  (default), the replica starts directly on cold start, serves the last cached
+  snapshot during temporary reconnects, and rotates across HA endpoints inside
+  the monitor without firing parallel `select` queries. The OVS DB part is
+  re-read on every scrape and merged into a private copy of the snapshot
+  (`Clone()` + `MergeOVS`), so readers always see a consistent, immutable view.
+
+## Layer 3 — metric assembly: `internal/collector`
+
+On each `/metrics` scrape the collector (phases run in parallel goroutines;
+wall time is the max of the OpenFlow, OVS and OVSDB phases, bounded by
+`--scrape.budget`, default 45s):
+
+1. dumps tables 65 and 0 (`ofclient`),
+2. resolves `(dp_key, port_key)` pairs through the state snapshot into
+   `(router, port, network, direction)` / VM-port identities,
+3. emits `ovn_port_traffic_{packets,bytes}_total` per port and direction,
+   plus the `ovn_port_info` inventory,
+4. emits the fleet-level rollups `ovn_traffic_{packets,bytes}_total`
+   (labels `kind,chassis,router,direction`): router-port flows are summed
+   per (router, direction) inside the same pass over table-65 clone flows,
+   VM flows per (chassis, direction) — one series per object instead of
+   one per port, so cluster dashboards scan 2–8 series per chassis instead
+   of the per-port families. The kind=router rollups and the
+   `ovn_network_traffic_*` tier are gated by `--traffic.chassis-rollup`
+   (default true; disable only after panels read recording rules); the
+   kind=vm chassis totals are emitted whenever the VM section is enabled.
+   A rollup series sums a changing set of
+   per-port counters: a reset of one member port drops the whole rollup
+   and `rate()` amplifies the spike by the member count (documented in
+   the metric help text).
+
+Info emission: VM `ovn_port_info` is emitted only by the chassis hosting
+the port binding (each series exists exactly once across the cluster).
+Router `ovn_port_info` is chassis-global inventory, so every exporter
+emits the full router inventory labeled with its own chassis — the fleet
+keeps serving inventory after the loss of any single exporter, and
+per-chassis joins stay self-contained. Consumers must aggregate router
+info with `max`/`count` (the same port is reported by every chassis);
+the dashboards shipped in this repo do exactly that.
+Scrape phase durations, flow counts and cache hit statistics are exposed as
+`ovn_port_metrics_*` self metrics.
+
+Table statistics (`OFPST_TABLE`) are filtered at emission: OVS reports
+the entire OpenFlow table space 0..253 while the OVN pipeline occupies
+only its head, so a table is emitted when it is known to the pipeline
+reference (`ovnTableNames`, the source of `ovn_bridge_table_info`) or
+when it carries any non-zero stat — empty unnamed slots produce no
+series.
+
+Alongside the flow-derived families the same scrape also emits, from the
+bridge and the local system: per-interface stats (`OFPST_PORT` →
+`ovn_interface_*`), bridge aggregates (`OFPST_AGGREGATE` →
+`ovn_bridge_flows`, `ovn_bridge_flow_*`), per-table statistics (`OFPST_TABLE` →
+`ovn_bridge_table_*`), OVSDB `Interface.statistics` (`ovn_ovs_interface_*`),
+and the kernel drop counters of tunnel devices (sysfs → `ovn_netdev_*`).
+
+## Per-FIP entry point accounting (distributed router vantage)
+
+This section summarizes the FIP/VIP extraction design: the parser
+details, VIP resolution and the operational caveats.
+
+A FIP in OVN is a `dnat_and_snat` rule of the NB `NAT` table, which northd
+materializes in the SB `Logical_Flow` table as a flow pair on the logical-
+router datapath: `match: ip4.dst == <FIP>` / `actions: ct_dnat(<ip>);`
+(lr_in_dnat stage) and `match: ip4.src == <internal>` / `actions:
+ct_snat(<FIP>);` (lr_out_snat stage). The exporter keeps a single FIP mode
+and needs no NB access at all — the exporter stays SB-only:
+
+- **Inventory from SB `Logical_Flow`.** Both `monitor_cond_since` and `select`
+  filter `Logical_Flow` **server-side** to only the two FIP NAT stages and
+  request only `match`, `actions`, and `logical_datapath`:
+  - `monitor_cond_since` uses **one** `<monitor-cond-request>` entry whose `where`
+    array OR-combines (`ovsdb_condition_match_any_clause`)
+    `external_ids includes ["map",[["stage-name","lr_in_dnat"]]]` and
+    `external_ids includes ["map",[["stage-name","lr_out_snat"]]]` (`ovsdb-server`
+    in `ovsdb/monitor.c` forbids listing the same column in multiple monitor entries
+    per table, adding `logical_datapath != ["set",[]]` inside `monitor_cond` `where`
+    would OR-match every non-dp-group flow in the DB, and `NoV1Fallback` prevents
+    falling back to v1 `monitor` when server-side `where` filters are required);
+  - `select` uses two AND-evaluated ops (`lf_dnat` and `lf_snat`), each pairing
+    the `stage-name` clause with `logical_datapath != ["set",[]]`.
+  `northd` stamps `external_ids:stage-name` unconditionally in OVN 24.03 and
+  26.03, and using the same map-membership conditions on every node lets
+  `sb-relay` share a single `ovsdb_monitor` cache across the fleet. Distributed
+  Routers always populate `logical_datapath` (per-router `inport`/`outport`
+  matches prevent datapath-group sharing); note that multiple Gateway Routers
+  (`options:chassis`) sharing an identical `dnat_and_snat` `(external_ip, logical_ip)`
+  rule merge into a `Logical_DP_Group` with an empty `logical_datapath` and are
+  excluded (either server-side in `select` or in `isFIPCandidateLFRow`/`buildFIPs`).
+  Client-side Phase 1 filters out non-FIP rows inside those
+  two stages, and a strict parser re-validates every row (anchored single-IPv4
+  actions, a single bare host address per `ip4.dst`/`ip4.src` token — LB
+  backends' multi-arg `ct_dnat`, hairpin `ct_dnat`, subnet SNAT and IPv6 are
+  skipped). Because every logical router carries default `lr_in_dnat` /
+  `lr_out_snat` rows even with zero FIPs configured, the pre-filter row count
+  (`RawLFRows`) is exposed as `ovn_port_metrics_sb_objects{type="logical_flow"}`
+  alongside `type="fip"` and logs a once-per-episode `[warn]` if 0 rows arrive
+  while logical routers exist (smoke-check against AND-semantics or missing
+  `external_ids:stage-name`). The two halves are joined on `(logical_datapath, internal, fip)`:
+  only pairs present on BOTH sides form a FIP (a dnat-only rule does not pass
+  the join — a FIP entry point is a bidirectional mapping). Pairs on a
+  non-router datapath are skipped. (Note: OVSDB string-column `includes` on
+  `actions` matches zero rows, whereas map-column `includes` on `external_ids`
+  is native RFC 7047 map subset matching.)
+- **Traffic from the router pipeline** (`--traffic.fip`, family
+  `ovn_fip_router_traffic_*`). Two extra dumps: `lr_in_unsnat` for ingress —
+  flows matching `ip4.dst == FIP` with a bare `ct(...,nat)` action — and
+  `lr_out_undnat` for egress — flows matching `ip4.src ==` the internal
+  address, same bare-nat shape. The unsnat/undnat stages carry the FULL
+  bidirectional FIP traffic: for a `dnat_and_snat` record the reply packets
+  are conntrack-rewritten at undnat and never reach the snat commit table's
+  `ip4.src ==` flows (measured live: n_packets=0 there), while unsnat sees
+  every inbound packet to the FIP external IP. Flows are attributed to the
+  router via the metadata match, so a shared address on different routers
+  never cross-counts. This is the exact north-south traffic at the
+  termination point, independent of binding — including keepalived failover.
+  Cost: two extra dumps per scrape on every chassis where the router
+  datapath is realized (empty on chassis without it). Table numbers are
+  auto-detected by default from the switch's live flows via a streaming
+  `OFPTT_ALL` dump on an isolated session (`DumpAllFlowsFilteredContext`)
+  with exponential probe backoff (1m–15m) on failures, re-detecting when FIP
+  flows silently vanish or switch inventories appear — follows what
+  `ovn-controller` actually programmed, correct under mixed SB/controller
+  upgrades; `--of.table.fip-dnat`/`--of.table.fip-snat` remain explicit
+  overrides (with a once-per-episode WARN if pinned to commit-shaped tables
+  instead of unsnat/undnat). Version reference: on OVN 24.03 unsnat=13,
+  dnat=16, undnat=46, snat=48; on OVN 26.03 unsnat=13, dnat=18, undnat=49,
+  snat=51 (the new pipeline inserts pass-through stages at the old numbers).
+
+Entry point inventory: `ovn_fip_info` reports FIP → router → bound port
+per chassis hosting the port (port resolved via the
+`logical_ip → Port_Binding mac addresses` join; `entry_kind` classifies
+the port via neutron `external_ids` (case-insensitive) — `lb` = octavia
+VIP port, `vm` = tenant VIF; keepalived VIPs surface as `vm`). Virtual
+VIP ports (Port_Binding `type=virtual`) are never bound themselves: their
+inventory series is reported from the chassis of the virtual binding's
+chassis column when populated, else from the first bound parent from
+`options:virtual-parents` (the active octavia amphora); with no bound
+parent the entry point is realized nowhere and emits no inventory series.
+All metadata labels
+(`project`, `port_name`, `entry_kind`, `device_id`) degrade to EMPTY on a
+vanilla OVN landscape — the label set never depends on the landscape.
+
+Counting rules (documented in the metric help texts): never SUM
+`direction`; never SUM the FIP families with `ovn_port_traffic_*` (the
+same packets are counted in both); `sum by (fip)` across `chassis` is the
+fleet total (a FIP's flows live on one chassis at a time; during a DVR
+rebind both chassis may emit briefly).
+
+## Data path diagram
+
+```mermaid
+flowchart TB
+    subgraph NODE["Chassis: compute / gateway (each runs its own exporter instance)"]
+        direction TB
+        subgraph EXP["ovn-port-metrics-exporter :10555"]
+            direction TB
+            COL["internal/collector<br/>scrape cycle"]
+            OF["internal/ofclient<br/>own OpenFlow 1.3 client<br/>OFPST_FLOW dumps"]
+            ST["internal/state (Loader)<br/>HA failover · 30s TTL cache<br/>Clone + MergeOVS snapshot"]
+            DB["internal/ovsdbclient<br/>own RFC 7047 JSON-RPC client"]
+        end
+
+        subgraph OVS["Local OVS / OVN data plane"]
+            MGMT["br-int.mgmt<br/>OpenFlow mgmt unix socket"]
+            OVSDB["<rundir>/db.sock<br/>local OVS DB<br/>(iface-id ↔ ofport)"]
+            T65["table 65<br/>LOG_TO_PHY"]
+            T0["table 0<br/>PHY_TO_LOG"]
+            OVSCH["Open_vSwitch<br/>external_ids:ovn-remote"]
+        end
+    end
+
+    subgraph CLUSTER["OVN cluster (SB reachable from all nodes)"]
+        SBN["OVN SB ovn-sb db<br/>(tcp://… list for HA)"]
+        SBN2["OVN SB standby"]
+    end
+
+    PROM["Prometheus<br/>scrape /metrics (interval is<br/>a deployment setting)<br/>external label bundle=cluster"]
+    GRAF["Grafana dashboard<br/>ovn-port-metrics"]
+
+    COL -- "parallel: OF dumps" --> OF
+    OF -- "unix OFPST_FLOW / TABLE / PORT" --> MGMT
+    MGMT --- T65
+    MGMT --- T0
+    OF -- "flow stats:<br/>packets/bytes, metadata,<br/>reg15, in_port, actions" --> COL
+
+    COL -- "parallel: resolve metadata" --> ST
+    ST -- "monitor_cond_since (select fallback opt-in)" --> DB
+    DB -- "unix" --> OVSDB
+    DB -- "tcp, random sticky-order<br/>(HA failover + cooldown)" --> SBN
+    SBN -.- SBN2
+    OVSCH -- "auto-discovery of<br/>SB endpoint list" --> OVSDB
+    ST -- "ports, routers, addresses<br/>(neutron:cidrs), chassis,<br/>device_id, locality" --> COL
+
+    COL -- "metrics" --> PROM
+    PROM --> GRAF
+```
+
+## Table 65 flow classification
+
+```mermaid
+flowchart TB
+    F["table 65 flow<br/>metadata = dp tunnel key, reg15 = port key"] --> CL{"action contains<br/>NXAST_CLONE?"}
+    CL -- "yes (clone)" --> DP{"dp = ?"}
+    DP -- "logical router datapath" --> EGR["router LRP (or cr- redirect port)<br/>EGRESS of router port"]
+    DP -- "logical switch datapath" --> ING["join LSP → peer LRP<br/>INGRESS of router port<br/>(peer = lrp-<lsp uuid>)"]
+    CL -- "no (plain output)" --> TAP{"output ofport is<br/>local tap of the VIF?"}
+    TAP -- "yes" --> VMI["VM INGRESS<br/>(deliversLocally)"]
+    TAP -- "no (tunnel port)" --> SKIP["skip — remote delivery,<br/>avoids cross-chassis double count"]
+    T0["table 0: in_port priority 100,<br/>no VLAN/conjunction"] --> VME["VM EGRESS<br/>(in_port ofport → iface-id)"]
+```
+
+## Invariants (validated with iperf, ~0.2% residual)
+
+- L2 (intra-subnet) traffic never produces router-port series.
+- Routed L3 traffic holds byte-exact:
+  `VM egress(sender) == LRP ingress == peer-LRP egress == VM ingress(receiver)`.
+- Both directions of a routed path are visible on the chassis where the
+  packets physically flow (distributed routing); the peer LRP counters of a
+  remote router port appear on the chassis hosting its `cr-` redirect.
+
+## CMS / metadata enrichment separation (0.6.0 roadmap)
+
+### Current state (`0.5.x`)
+
+- **CMS-agnostic OVN core:** the OpenFlow client (`internal/ofclient`),
+  OVSDB JSON-RPC client (`internal/ovsdbclient`), persistent SB monitor replica
+  (`sbReplica` with `monitor_cond_since` and `NoV1Fallback`), `OFPST_*` dumps,
+  native `Datapath_Binding` / `Port_Binding` indexing (`options:peer`, `mac`,
+  `type=virtual` + `options:virtual-parents`), `Chassis` / `Encap` lookups, and
+  `Logical_Flow` `dnat_and_snat` FIP inventory work purely on native OVN/OVS
+  primitives with no OpenStack runtime dependency.
+- **Interleaved OpenStack enrichment:** OpenStack/Neutron/Octavia metadata
+  rules (`neutron:*` keys in `external_ids`, `external_ids:name2`, `lrp-<uuid>`
+  join naming heuristics, and `entryKind` classifying `octavia*` / `compute:*`)
+  are currently interleaved into `internal/state` and `internal/collector` as
+  implicit fallback paths and degrade to empty labels (`""`) on vanilla OVN.
+
+### Design rationale
+
+- **Single codebase over parallel release lines:** splitting vanilla OVN and
+  OpenStack into separate exporter branches/binaries would duplicate more than
+  95% of the codebase — OpenFlow framing, OVSDB monitor state machine, HA
+  failover, scrape budget, and bridge/sysfs collectors — and is explicitly avoided.
+- **Explicit adapter selection over stacked fallback chains:** chaining implicit
+  cross-CMS fallbacks (`try CMS A -> try CMS B -> try native OVN`) does not
+  scale cleanly when additional CMS integrations are introduced:
+  - a **native OVN** deployment wants to turn off all OpenStack heuristics
+    explicitly and resolve solely from native OVN schema columns/options;
+  - an **OpenStack** deployment wants OpenStack attribution and naming rules
+    evaluated **first** and deterministically rather than as a tail fallback;
+  - future CMS layers (for example `ovn-kubernetes` reading `k8s.ovn.org/*`)
+    should plug into a clean boundary rather than adding yet another branch to
+    core lookup helpers.
+
+### Planned `0.6.0` architecture
+
+Move CMS-specific label extraction and peer/display-name resolution behind an
+explicit pluggable CMS metadata adapter selected via configuration (for
+example `--cms=none|openstack|...`, preserving a migration compatibility
+default), keeping the OVN core free of CMS assumptions:
+
+```mermaid
+flowchart LR
+    CORE["OVN Core (CMS-agnostic)<br/>OF dumps · SB monitor_cond_since · native bindings"]
+    ADAPT["Selected CMS Adapter<br/>--cms=none | openstack | future CMS"]
+    NONE["none (native OVN)<br/>options:peer · name · mac · virtual-ip"]
+    OS["openstack (Neutron / Nova / Octavia)<br/>neutron:* · name2 · lrp-* · entry_kind"]
+    K8S["future CMS (e.g. ovn-kubernetes)<br/>k8s.ovn.org/* annotations"]
+    COL["Collector & Prometheus metrics"]
+
+    CORE --> ADAPT
+    ADAPT --> NONE
+    ADAPT --> OS
+    ADAPT --> K8S
+    NONE --> COL
+    OS --> COL
+    K8S --> COL
+```
+
+- **OVN Core (CMS-agnostic):** OpenFlow 1.3 dumps and table auto-detection,
+  `monitor_cond_since` + `NoV1Fallback` SB replica, tunnel-key indexing, native
+  `dnat_and_snat` flow-pair extraction, and bridge/interface/netdev counters.
+- **`none` (native OVN):** disables all CMS-specific `external_ids` parsing,
+  naming heuristics (`lrp-<uuid>`), and `entry_kind` classification; resolves
+  strictly via native OVN `options:peer` (or optional `--ovn.nb-endpoint`),
+  `external_ids:name`, and `Port_Binding.mac` / `options:virtual-ip`.
+- **`openstack` (Neutron / Nova / Octavia):** evaluates OpenStack attribution
+  first (`neutron:project_id`, `neutron:device_id`, `neutron:device_owner` →
+  `entry_kind`, `neutron:port_name`, `neutron:is_ext_gw`, `neutron:port_fip`,
+  `neutron:cidrs`, `neutron:network_name`, `external_ids:name2`, `lrp-<uuid>`
+  join convention).
+- **Future CMS adapters:** implement the same adapter interface cleanly without
+  modifying the OVN core or chaining fallback cascades.

@@ -1,0 +1,81 @@
+# Prometheus-compatible recording rules for ovn-port-metrics-exporter.
+#
+# These rules pre-aggregate the heaviest fleet-level aggregations once per
+# evaluation interval instead of on every dashboard load. The file is consumed
+# unchanged by either:
+#   - Prometheus: add to `rule_files` in prometheus.yml
+#   - VictoriaMetrics vmalert: mount and reference via `-rule` flag
+#
+# Expressions use only Prometheus-compatible PromQL (rate, sum by, +).
+# Recorded series are gauges (rates) — never apply rate() on top of them.
+#
+# Scope: the recording-rules dashboard (dashboards/ovn-port-metrics-rules.json)
+# reads these records for its fleet-level panels ("Total traffic (bit/s)",
+# "Total traffic by kind & direction (bit/s)", "Top chassis (bit/s, topk 20)",
+# "Top networks (bit/s, topk 15)", "Top routers (bit/s, topk 15)", and
+# "Drops by chassis (packets/s, topk 20, OFPST_PORT scope)") — a 10x+ scan
+# reduction vs the raw families. The main dashboard
+# (dashboards/ovn-port-metrics.json) still reads the RAW exporter families.
+# Do NOT disable the exporter rollups (--traffic.chassis-rollup) until every
+# consumer is rewired to the records.
+#
+# Requirements for the records to be COMPLETE:
+#   1. Both traffic sections enabled on the exporters: --router-ports.enabled
+#      (default true) AND --vm-ports.enabled (default false — must be set
+#      explicitly). A disabled section emits no per-port series, so its traffic
+#      silently vanishes from the recorded totals.
+#   2. environment/bundle labels are NOT emitted by the exporter — they are
+#      attached by the monitoring stack (metric_relabel_configs or equivalent).
+#      If they are absent, the rules still record, but with empty labels that
+#      never match the dashboard matchers (environment=~"$environment", ...).
+#
+# The network/router rules do NOT group by chassis: every chassis reports a
+# series for every network/router it observes, so keeping chassis in the
+# grouping would preserve the full per-chassis duplication the rules exist
+# to collapse. Cross-chassis sum merges real (distributed-router) traffic,
+# not duplicates.
+#
+# Direction semantics (validated live): every transiting byte appears once
+# as an egress leg and once as an ingress leg, and the two directional sums
+# agree within ~2% on routed networks. The records keep the direction label,
+# so summing ACROSS directions doubles the real transit. For single-count
+# totals use one direction or max() over direction (max also keeps the
+# dominant observed leg on uplink networks, where the far side is the
+# unmeasured physical port). Totals in the dashboards use max() over
+# direction; the per-port drill-down panels in the main dashboard
+# (dashboards/ovn-port-metrics.json) pin a single
+# direction instead (tx/rx shown as separate series).
+groups:
+  - name: ovn-port-metrics
+    interval: 60s
+    rules:
+      # Per-network traffic rate split by kind (router vs vm). Keeps the kind
+      # label so router and VM traffic traversing the same logical switch are
+      # not double-counted when summed (collapses per-chassis series into
+      # fleet-wide network series).
+      - record: ovn:network_traffic_bytes:rate5m
+        expr: sum by (environment, bundle, kind, network, direction) (rate(ovn_port_traffic_bytes_total[5m]))
+
+      # Per-router traffic rate. Designed to feed the "Top routers (bit/s,
+      # topk 15)" panel and fleet router overview without scanning raw per-port
+      # series.
+      - record: ovn:router_traffic_bytes:rate5m
+        expr: sum by (environment, bundle, router, direction) (rate(ovn_port_traffic_bytes_total{kind="router"}[5m]))
+
+      # Per-chassis total traffic rate split by kind (router vs vm). Keeps
+      # kind so router and VM traffic on the same chassis are not
+      # double-counted when summed.
+      - record: ovn:chassis_traffic_bytes:rate5m
+        expr: sum by (environment, bundle, kind, chassis, direction) (rate(ovn_port_traffic_bytes_total[5m]))
+
+      # Per-chassis interface drop rate (rx + tx combined, packets/s). Sums
+      # each counter direction over (environment, bundle, chassis) first before
+      # adding so per-interface label differences never drop samples; both
+      # sides always cover the same chassis set (rx/tx come from one
+      # OFPST_PORT dump per scrape), so the join is 1:1 in practice.
+      # Scope: OFPST_PORT bridge-port counters only. A dashboard panel that
+      # totals drops per cluster would additionally sum ovn_ovs_interface_* and
+      # ovn_netdev_* families, so when panels are rewired to this record
+      # the displayed value intentionally drops (~2-3x compared to summing all drop families).
+      - record: ovn:chassis_drops:rate5m
+        expr: sum by (environment, bundle, chassis) (rate(ovn_interface_receive_dropped_total[5m])) + sum by (environment, bundle, chassis) (rate(ovn_interface_transmit_dropped_total[5m]))

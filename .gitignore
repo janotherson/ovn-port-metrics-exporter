@@ -1,0 +1,16 @@
+ore
+ovn-port-metrics-exporter
+ore.exe
+ovn-port-metrics-exporter.exe
+
+# macOS / editor metadata
+.DS_Store
+*~
+*.swp
+.idea/
+.vscode/
+
+# Local test/debug artifacts
+*.metrics
+*.out
+coverage.*

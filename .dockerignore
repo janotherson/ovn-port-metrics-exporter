@@ -1,0 +1,23 @@
+# Build artifacts
+ore
+ore.exe
+ovn-port-metrics-exporter
+ovn-port-metrics-exporter.exe
+
+# VCS, CI, docs, and non-runtime assets
+.git
+.github
+.gitignore
+.golangci.yml
+Makefile
+docs/
+dashboards/
+recording-rules/
+*.md
+*_test.go
+
+# Local junk
+.DS_Store
+*.metrics
+*.out
+coverage.*

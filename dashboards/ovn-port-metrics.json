@@ -1,0 +1,3513 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "OVN port traffic, router/VM inventory, bridge/OVS/netdev health, and exporter diagnostics (expects external Prometheus relabel labels: environment, bundle).",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "liveNow": false,
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 55,
+      "title": "Overview",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Only failing (chassis, kind) pairs are listed; an empty table means every exporter section is up. Details: chassis and section; staleness is available via ovn_port_metrics_last_scrape_timestamp_seconds.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "footer": {
+              "reducers": []
+            },
+            "inspect": false
+          },
+          "noValue": "all exporters up",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              },
+              {
+                "color": "red",
+                "value": 80
+              }
+            ]
+          }
+        }
+      },
+      "gridPos": {
+        "h": 3,
+        "w": 4,
+        "x": 0,
+        "y": 1
+      },
+      "id": 31,
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ovn_port_metrics_up{environment=~\"$environment\", bundle=~\"$bundle\", chassis=~\"$chassis\"} == 0",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Down exporters",
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true,
+              "instance": true,
+              "job": true
+            },
+            "renameByName": {
+              "kind": "section"
+            }
+          }
+        }
+      ],
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Worst-chassis p95 of the exporter scrape cycle over the last 15m. Healthy: well below the Prometheus scrape_timeout; growth means a node is falling behind (heavy SB refresh or big flow tables).",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 3,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              },
+              {
+                "color": "orange",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "s"
+        }
+      },
+      "gridPos": {
+        "h": 3,
+        "w": 4,
+        "x": 4,
+        "y": 1
+      },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "value",
+        "wideLayout": true
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(quantile_over_time(0.95, ovn_port_metrics_scrape_duration_seconds{environment=~\"$environment\", bundle=~\"$bundle\",chassis=~\"$chassis\"}[15m]))",
+          "format": "time_series",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "title": "Scrape duration (p95 over 15m)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "SB cache hit ratio over 15m. With --cache.sb-monitor=true and --cache.sb-select-fallback=false (defaults) the monitor replica serves every scrape with zero SELECTs, so misses occur only on cold start or before seeding; with --cache.sb-monitor=false or --ovn.nb-endpoint set, misses recur once per cache TTL (30s default) \u2014 an oscillating ratio is expected there, not a fault.",
+      "fieldConfig": {
+        "defaults": {
+          "max": 100,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": 0
+              },
+              {
+                "color": "green",
+                "value": 50
+              }
+            ]
+          },
+          "unit": "percent"
+        }
+      },
+      "gridPos": {
+        "h": 3,
+        "w": 4,
+        "x": 8,
+        "y": 1
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "value",
+        "wideLayout": true
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "100 * sum(rate(ovn_port_metrics_cache_hits_total{environment=~\"$environment\", bundle=~\"$bundle\", chassis=~\"$chassis\"}[15m])) / clamp_min(sum(rate(ovn_port_metrics_cache_hits_total{environment=~\"$environment\", bundle=~\"$bundle\", chassis=~\"$chassis\"}[15m])) + sum(rate(ovn_port_metrics_cache_misses_total{environment=~\"$environment\", bundle=~\"$bundle\", chassis=~\"$chassis\"}[15m])), 0.001)",
+          "format": "time_series",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "title": "SB cache hit ratio",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Number of chassis traffic sections currently reporting up=0 (kind in router/vm/fip-router: data source lost, OF session down, or budget-gated phase; supplementary interface/internal/netdev failures increment ovn_port_metrics_scrape_errors_total without setting up=0).",
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        }
+      },
+      "gridPos": {
+        "h": 3,
+        "w": 4,
+        "x": 12,
+        "y": 1
+      },
+      "id": 3,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "value",
+        "wideLayout": true
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(ovn_port_metrics_up{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"} == bool 0)",
+          "format": "time_series",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "title": "Degraded sections (up=0)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Packet drops per second across bound bridge ports (port!=\"\"), OVS interfaces and netdevs of the selected chassis (fleet-wide when All). 0 is healthy; growth points at oversubscription or uplink issues. No trend line on purpose: the sparkline would turn this cheap instant check into six range scans.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "continuous-GrYlRd"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "pps"
+        }
+      },
+      "gridPos": {
+        "h": 3,
+        "w": 4,
+        "x": 16,
+        "y": 1
+      },
+      "id": 51,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": false
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum(rate(ovn_interface_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\", port!=\"\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_interface_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\", port!=\"\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_ovs_interface_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_ovs_interface_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_netdev_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_netdev_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0))",
+          "format": "time_series",
+          "legendFormat": "drops/s",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "title": "Drops/s (cluster)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Forwarded traffic per (environment, bundle, kind): split into router vs vm bars so north-south traffic is not double-counted across legs, taking the max-direction rate per chassis summed across chassis. Requires ovn_traffic_bytes_total and --traffic.chassis-rollup (default on).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "continuous-GrYlRd"
+          },
+          "decimals": 1,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 3,
+        "w": 4,
+        "x": 20,
+        "y": 1
+      },
+      "id": 11,
+      "options": {
+        "displayMode": "lcd",
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": false
+        },
+        "maxVizHeight": 300,
+        "minVizHeight": 16,
+        "minVizWidth": 8,
+        "namePlacement": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true,
+        "sizing": "auto",
+        "valueMode": "color"
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "8 * sum by (environment, bundle, kind) (max by (environment, bundle, chassis, kind) (sum by (environment, bundle, chassis, kind, direction) (rate(ovn_traffic_bytes_total{kind=~\"router|vm\",chassis=~\"$chassis\",environment=~\"$environment\",bundle=~\"$bundle\"}[$__rate_interval]))))",
+          "format": "time_series",
+          "instant": true,
+          "legendFormat": "{{environment}} {{bundle}} {{kind}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Total bit/s by cluster",
+      "type": "bargauge"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Top-10 logical routers by total routed traffic, read from the rollup family ovn_traffic_bytes_total (no per-port scan). Requires --traffic.chassis-rollup (default on); exporters with the gate off contribute nothing to this panel.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 25,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "showValues": false,
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bps"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 4
+      },
+      "id": 30,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(10, 8 * max by (environment, bundle, router) (sum by (environment, bundle, router, direction) (rate(ovn_traffic_bytes_total{kind=\"router\",chassis=~\"$chassis\",environment=~\"$environment\",bundle=~\"$bundle\"}[$__rate_interval]))))",
+          "format": "time_series",
+          "instant": false,
+          "legendFormat": "{{router}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Top routers (bit/s)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Top-10 VM ports by total traffic. Requires --vm-ports.enabled (default false). Legend shows the neutron port id; resolve ip/owner in the VM ports section (the ovn_port_info join was dropped here: it doubled the panel cost).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 25,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "showValues": false,
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "percentage",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bps"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 4
+      },
+      "id": 54,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(10, max by (port) (sum by (port, direction) (8 * rate(ovn_port_traffic_bytes_total{kind=\"vm\",chassis=~\"$chassis\",environment=~\"$environment\",bundle=~\"$bundle\"}[$__rate_interval]))))",
+          "format": "time_series",
+          "legendFormat": "{{port}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Top VM (bit/s)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Top-5 chassis by dominant forwarded traffic leg (max over kind and direction across router and VM rollups, avoiding router+vm double counting). Fleet balance check: a chassis standing out means skewed scheduling or a hot tenant. Requires --traffic.chassis-rollup (default on).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 25,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "showValues": false,
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bps"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 4
+      },
+      "id": 52,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(5, 8 * max by (chassis) (sum by (chassis, kind, direction) (rate(ovn_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",kind=~\"router|vm\"}[$__rate_interval]))))",
+          "format": "time_series",
+          "legendFormat": "{{chassis}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Top chassis (bit/s)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Cluster-wide volume through geneve/vxlan/stt/gre tunnel interfaces: east-west overlay traffic. rx = received from tunnels, tx = sent into tunnels.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 25,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "showValues": false,
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bps"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 12
+      },
+      "id": 53,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "table",
+          "overflow": "ellipsis",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "8 * sum(rate(ovn_ovs_interface_receive_bytes_total{environment=~\"$environment\", type=~\"geneve|vxlan|stt|gre\",chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval]))",
+          "format": "time_series",
+          "legendFormat": "overlay rx",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "8 * sum(rate(ovn_ovs_interface_transmit_bytes_total{environment=~\"$environment\", type=~\"geneve|vxlan|stt|gre\",chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval]))",
+          "format": "time_series",
+          "legendFormat": "overlay tx",
+          "refId": "B"
+        }
+      ],
+      "title": "Overlay: bit/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Active OpenFlow flows summed per bridge - one bar per chassis (OFPST_TABLE), sorted from largest to smallest (topk in the query: bar gauge frames cannot be re-sorted by transforms). Scales to any fleet size; expand Flow tables section for per-table detail of a specific chassis.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "continuous-GrYlRd"
+          },
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 12
+      },
+      "id": 50,
+      "options": {
+        "displayMode": "basic",
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": false
+        },
+        "maxVizHeight": 300,
+        "minVizHeight": 16,
+        "minVizWidth": 8,
+        "namePlacement": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [],
+          "fields": "",
+          "values": true
+        },
+        "showUnfilled": true,
+        "sizing": "auto",
+        "valueMode": "color"
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "topk(20, sum by (chassis) (ovn_bridge_table_flows{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"}))",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Total flows by chassis",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "instance": true,
+              "job": true
+            },
+            "indexByName": {
+              "chassis": 0,
+              "flows": 1
+            },
+            "renameByName": {
+              "Value": "flows"
+            }
+          }
+        }
+      ],
+      "type": "bargauge"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "id": 56,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Rx + tx per router across selected chassis. Tx plotted up, rx down (negated).",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": true,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "bps"
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 14
+          },
+          "id": 6,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "sortBy": "Name",
+              "sortDesc": false
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(15, 8 * (sum by (router) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"egress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval]))))",
+              "format": "time_series",
+              "legendFormat": "{{router}} tx",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "-topk(15, 8 * (sum by (router) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"ingress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval]))))",
+              "format": "time_series",
+              "legendFormat": "{{router}} rx",
+              "refId": "B"
+            }
+          ],
+          "title": "Router traffic by router (bit/s)",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Traffic per router port (LRP), tx up / rx down (from the port). port = LRP name (lrp-<neutron port id>); ip = LRP networks mirrored to SB neutron:cidrs.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": true,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "bps"
+            }
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 21
+          },
+          "id": 12,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "sortBy": "Name",
+              "sortDesc": false
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(15, 8 * (sum by (environment, bundle, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"egress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_port_info{environment=~\"$environment\", kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
+              "format": "time_series",
+              "legendFormat": "port:{{port}} ip:{{addresses}} tx",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "-topk(15, 8 * (sum by (environment, bundle, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"ingress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_port_info{environment=~\"$environment\", kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
+              "format": "time_series",
+              "legendFormat": "port:{{port}} ip:{{addresses}} rx",
+              "refId": "B"
+            }
+          ],
+          "title": "Ports: bit/s",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Traffic per router port (LRP), tx up / rx down (from the port). port = LRP name (lrp-<neutron port id>); ip = LRP networks mirrored to SB neutron:cidrs.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": true,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "pps"
+            }
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 21
+          },
+          "id": 13,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "sortBy": "Name",
+              "sortDesc": false
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(15, sum by (environment, bundle, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"egress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_port_info{environment=~\"$environment\", kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
+              "format": "time_series",
+              "legendFormat": "port:{{port}} ip:{{addresses}} tx",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "-topk(15, sum by (environment, bundle, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"ingress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_port_info{environment=~\"$environment\", kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
+              "format": "time_series",
+              "legendFormat": "port:{{port}} ip:{{addresses}} rx",
+              "refId": "B"
+            }
+          ],
+          "title": "Ports: packets/s",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Port inventory of this router from ovn_port_info (ext_gw marks the external gateway port; addresses are the LRP IP networks from SB neutron:cidrs).",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "align": "auto",
+                "cellOptions": {
+                  "type": "auto"
+                },
+                "footer": {
+                  "reducers": []
+                },
+                "inspect": false
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              }
+            }
+          },
+          "gridPos": {
+            "h": 5,
+            "w": 24,
+            "x": 0,
+            "y": 29
+          },
+          "id": 14,
+          "options": {
+            "cellHeight": "sm",
+            "showHeader": true
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "max by (router, port, network, addresses, ext_gw) (ovn_port_info{environment=~\"$environment\", kind=\"router\",router=~\"$router\",bundle=~\"$bundle\"})",
+              "format": "table",
+              "instant": true,
+              "range": false,
+              "refId": "A"
+            }
+          ],
+          "title": "Ports of $router",
+          "transformations": [
+            {
+              "id": "labelsToFields",
+              "options": {}
+            },
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true,
+                  "Value": true,
+                  "__name__": true,
+                  "chassis": true,
+                  "device_id": true,
+                  "fip": true,
+                  "instance": true,
+                  "job": true,
+                  "kind": true,
+                  "project_id": true
+                },
+                "indexByName": {
+                  "addresses": 3,
+                  "ext gw": 4,
+                  "network": 2,
+                  "port": 1,
+                  "router": 0
+                },
+                "renameByName": {
+                  "addresses": "addresses",
+                  "ext_gw": "ext gw",
+                  "network": "network"
+                }
+              }
+            }
+          ],
+          "type": "table"
+        }
+      ],
+      "title": "Router: $router",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 22
+      },
+      "id": 57,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Traffic per VM port, tx up / rx down (from the port). Requires --vm-ports.enabled (default false). port = neutron port id (SB Port_Binding logical_port); ip = port IP from neutron:cidrs; owner = neutron:device_id \u2014 UUID of the port owner (VM instance for compute:nova ports, empty for ownerless/infra ports). Map owner -> instance via nova or `openstack port show <port>`.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": true,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "bps"
+            }
+          },
+          "gridPos": {
+            "h": 11,
+            "w": 24,
+            "x": 0,
+            "y": 15
+          },
+          "id": 21,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(15, 8 * (sum by (chassis, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"egress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_port_info{environment=~\"$environment\", kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
+              "format": "time_series",
+              "legendFormat": "chassis:{{chassis}} port:{{port}} ip:{{addresses}} owner:{{device_id}} tx",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "-topk(15, 8 * (sum by (chassis, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"ingress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_port_info{environment=~\"$environment\", kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
+              "format": "time_series",
+              "legendFormat": "chassis:{{chassis}} port:{{port}} ip:{{addresses}} owner:{{device_id}} rx",
+              "refId": "B"
+            }
+          ],
+          "title": "VM ports: bit/s by port",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Traffic per VM port, tx up / rx down (from the port). Requires --vm-ports.enabled (default false). port = neutron port id (SB Port_Binding logical_port); ip = port IP from neutron:cidrs; owner = neutron:device_id \u2014 UUID of the port owner (VM instance for compute:nova ports, empty for ownerless/infra ports). Map owner -> instance via nova or `openstack port show <port>`.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": true,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "pps"
+            }
+          },
+          "gridPos": {
+            "h": 10,
+            "w": 24,
+            "x": 0,
+            "y": 26
+          },
+          "id": 22,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(15, sum by (chassis, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"egress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_port_info{environment=~\"$environment\", kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
+              "format": "time_series",
+              "legendFormat": "chassis:{{chassis}} port:{{port}} ip:{{addresses}} owner:{{device_id}} tx",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "-topk(15, sum by (chassis, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"ingress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_port_info{environment=~\"$environment\", kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
+              "format": "time_series",
+              "legendFormat": "chassis:{{chassis}} port:{{port}} ip:{{addresses}} owner:{{device_id}} rx",
+              "refId": "B"
+            }
+          ],
+          "title": "VM ports: packets/s by port",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Kernel drops/errors of the tap devices backing VM ports (OFPST_PORT; only interfaces with a real kernel netdev report them \u2014 VM taps do, patch ports and tunnel vports do not).",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "pps"
+            }
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 36
+          },
+          "id": 42,
+          "options": {
+            "legend": {
+              "calcs": [
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, sum by (interface) (rate(ovn_interface_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{interface}} rx drop",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, sum by (interface) (rate(ovn_interface_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{interface}} tx drop",
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, sum by (interface) (rate(ovn_interface_receive_errors_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{interface}} rx err",
+              "refId": "C"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, sum by (interface) (rate(ovn_interface_transmit_errors_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{interface}} tx err",
+              "refId": "D"
+            }
+          ],
+          "title": "VM ports: drops & errors (pps)",
+          "type": "timeseries"
+        }
+      ],
+      "title": "VM ports",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 23
+      },
+      "id": 58,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Active flows per flow table (OFPST_TABLE; one chart per chassis), with the bridge total as a bold overlay. Shows where the bridge's flow budget lives and catches flow growth in tables the exporter does not scrape.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 20,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "short"
+            }
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 16
+          },
+          "id": 40,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "sortBy": "Name",
+              "sortDesc": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (table) (ovn_bridge_table_flows{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"})",
+              "format": "time_series",
+              "legendFormat": "table {{table}}",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum(ovn_bridge_table_flows{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"})",
+              "format": "time_series",
+              "legendFormat": "TOTAL (all tables)",
+              "refId": "B"
+            }
+          ],
+          "title": "Flow tables: active flows",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Packet lookups per second per flow table (per chassis): which tables are hot in the datapath.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "pps"
+            }
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 24
+          },
+          "id": 41,
+          "options": {
+            "legend": {
+              "calcs": [
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "sortBy": "Name",
+              "sortDesc": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (table) (rate(ovn_bridge_table_lookups_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval]))",
+              "format": "time_series",
+              "legendFormat": "table {{table}}",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (table) (rate(ovn_bridge_table_matched_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval]))",
+              "format": "time_series",
+              "instant": false,
+              "legendFormat": "{{table}} matched/s",
+              "refId": "C"
+            }
+          ],
+          "title": "Flow tables: lookups/s & matched/s",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "What each OpenFlow table of the OVN pipeline is: which flows land there and what the table is for (derived from the OVN source: controller/lflow.h + northd/northd.h PIPELINE_STAGE). Joined with the live per-table flow counts of this bridge.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "custom": {
+                "align": "auto",
+                "cellOptions": {
+                  "type": "auto"
+                },
+                "inspect": false
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "active flows"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 110
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "h": 4,
+            "w": 24,
+            "x": 0,
+            "y": 32
+          },
+          "id": 47,
+          "options": {
+            "cellHeight": 36,
+            "footer": {
+              "countRows": false,
+              "fields": "",
+              "reducer": [
+                "sum"
+              ],
+              "show": false
+            },
+            "showHeader": true,
+            "sortBy": [
+              {
+                "desc": false,
+                "field": "table"
+              }
+            ]
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "max by (table) (ovn_bridge_table_flows{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}) * on(table) group_left(name) topk by (table) (1, max by (table, name) (ovn_bridge_table_info{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}))",
+              "format": "table",
+              "instant": true,
+              "legendFormat": "__auto",
+              "range": false,
+              "refId": "A"
+            }
+          ],
+          "title": "Flow tables: reference",
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true,
+                  "__name__": true,
+                  "bundle": true,
+                  "instance": true,
+                  "job": true
+                },
+                "indexByName": {
+                  "active flows": 2,
+                  "name": 1,
+                  "table": 0
+                },
+                "renameByName": {
+                  "Value": "active flows",
+                  "name": "description"
+                }
+              }
+            },
+            {
+              "id": "sortBy",
+              "options": {
+                "sort": [
+                  {
+                    "desc": false,
+                    "field": "table"
+                  }
+                ]
+              }
+            }
+          ],
+          "type": "table"
+        }
+      ],
+      "title": "Flow tables: $chassis",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 24
+      },
+      "id": 59,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Tunnel vport traffic per remote chassis (OVSDB Interface.statistics; remote resolved to the SB chassis name, raw IP when unresolvable; the kernel genev_sys device aggregates all tunnels).",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "bps"
+            }
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 17
+          },
+          "id": 44,
+          "options": {
+            "legend": {
+              "calcs": [
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, 8 * (sum by (chassis, remote) (rate(ovn_ovs_interface_receive_bytes_total{environment=~\"$environment\", chassis=~\"$chassis\",type=~\"geneve|vxlan|stt|gre\", bundle=~\"$bundle\"}[$__rate_interval]))))",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} rx <- {{remote}}",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "-topk(20, 8 * (sum by (chassis, remote) (rate(ovn_ovs_interface_transmit_bytes_total{environment=~\"$environment\", chassis=~\"$chassis\",type=~\"geneve|vxlan|stt|gre\", bundle=~\"$bundle\"}[$__rate_interval]))))",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} tx -> {{remote}}",
+              "refId": "B"
+            }
+          ],
+          "title": "Tunnels: bit/s by peer",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Non-logical OVS interfaces (tunnel vports, patch pairs, br-ex/br-int, physical NICs), top 10 (OVSDB Interface.statistics).",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "pps"
+            }
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 17
+          },
+          "id": 45,
+          "options": {
+            "legend": {
+              "calcs": [
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(10, sum by (chassis, interface, type) (rate(ovn_ovs_interface_receive_packets_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} {{interface}} ({{type}}) rx",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(10, sum by (chassis, interface, type) (rate(ovn_ovs_interface_transmit_packets_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} {{interface}} ({{type}}) tx",
+              "refId": "B"
+            }
+          ],
+          "title": "Internal OVS: packets/s by interface",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Real drops/errors of internal OVS interfaces (OVSDB Interface.statistics) plus the shared geneve kernel device genev_sys_* (sysfs; aggregates all tunnels on the host \u2014 tunnel vports themselves report no drops).",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": 0
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "pps"
+            }
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 25
+          },
+          "id": 46,
+          "options": {
+            "legend": {
+              "calcs": [
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, sum by (chassis, interface, type) (rate(ovn_ovs_interface_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} {{interface}} ({{type}}) rx drop",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, sum by (chassis, interface, type) (rate(ovn_ovs_interface_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} {{interface}} ({{type}}) tx drop",
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, sum by (chassis, interface, type) (rate(ovn_ovs_interface_receive_errors_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} {{interface}} ({{type}}) rx err",
+              "refId": "C"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, sum by (chassis, interface, type) (rate(ovn_ovs_interface_transmit_errors_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} {{interface}} ({{type}}) tx err",
+              "refId": "D"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, sum by (chassis, interface) (rate(ovn_netdev_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} {{interface}} netdev rx drop",
+              "refId": "E"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "topk(20, sum by (chassis, interface) (rate(ovn_netdev_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} {{interface}} netdev tx drop",
+              "refId": "F"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "topk(20, sum by (chassis, interface) (rate(ovn_netdev_receive_errors_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "instant": false,
+              "legendFormat": "{{chassis}} {{interface}} netdev rx errors/s",
+              "refId": "G"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "topk(20, sum by (chassis, interface) (rate(ovn_netdev_transmit_errors_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "format": "time_series",
+              "instant": false,
+              "legendFormat": "{{chassis}} {{interface}} netdev tx errors/s",
+              "refId": "H"
+            }
+          ],
+          "title": "Internal OVS: drops & errors (pps)",
+          "type": "timeseries"
+        }
+      ],
+      "title": "OVS internal: tunnels, br-ex, physical",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 25
+      },
+      "id": 70,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Top-15 networks by dominant forwarded traffic leg (max over router vs VM per direction, so router and VM legs of the same flow are not double-counted). Requires --traffic.chassis-rollup (default on); membership churns between range steps.",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": true
+              },
+              "decimals": 3,
+              "unit": "bps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 0
+          },
+          "id": 69,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "topk(15, 8 * max by (environment, bundle, network) (sum by (environment, bundle, network, kind) (rate(ovn_network_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\", direction=\"egress\", chassis=~\"$chassis\", kind=~\"router|vm\"}[$__rate_interval]))))",
+              "format": "time_series",
+              "instant": false,
+              "legendFormat": "{{network}} egress",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "-topk(15, 8 * max by (environment, bundle, network) (sum by (environment, bundle, network, kind) (rate(ovn_network_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\", direction=\"ingress\", chassis=~\"$chassis\", kind=~\"router|vm\"}[$__rate_interval]))))",
+              "format": "time_series",
+              "instant": false,
+              "legendFormat": "{{network}} ingress",
+              "refId": "B"
+            }
+          ],
+          "title": "Network traffic: bit/s by network",
+          "type": "timeseries"
+        }
+      ],
+      "repeat": null,
+      "title": "Network rollups",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 26
+      },
+      "id": 60,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Wall time of the last completed scrape cycle per exporter. Includes all phases (they run in parallel) but not the single-flight queue wait: an overlap queued behind a slow cycle reports only its own work. Healthy nodes sit close together; growth means a local source is slow (OVS/OVN DB, big flow tables), not Prometheus. The cycle is bounded by --scrape.budget (45s default); a third concurrent scrape is rejected with 503.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 0
+          },
+          "id": 63,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "overflow": "ellipsis",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "ovn_port_metrics_scrape_duration_seconds{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}",
+              "format": "time_series",
+              "legendFormat": "{{chassis}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Scrape duration by chassis",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Per-phase wall time of the last cycle. The OF dumps (port/table/flow/aggregate) run in parallel over one session, so every phase includes waiting behind the others: individual phases spike in turns (whichever reply chain finishes last eats the contention), while the batch wall time stays the max, not the sum.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 0
+          },
+          "id": 61,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "overflow": "ellipsis",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "ovn_port_metrics_phase_duration_seconds{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}",
+              "format": "time_series",
+              "legendFormat": "{{chassis}} \u00b7 {{phase}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Phase durations: $chassis",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Sum of phase durations vs the measured wall time of the same cycle. Phases overlap in one parallel batch, so the sum exceeds wall time; wall is bounded by max(ovs_db_load, ovn_db_load, OF dump batch, netdev). A flat wall with a growing sum is parallel scheduling overlap, not extra wall latency.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "showValues": false,
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "s"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": "/^measured total/"
+                },
+                "properties": [
+                  {
+                    "id": "custom.lineWidth",
+                    "value": 3
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 8
+          },
+          "id": 62,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "overflow": "ellipsis",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (chassis) (ovn_port_metrics_phase_duration_seconds{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"})",
+              "format": "time_series",
+              "legendFormat": "sum of phases \u00b7 {{chassis}}",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "ovn_port_metrics_scrape_duration_seconds{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}",
+              "format": "time_series",
+              "legendFormat": "measured total \u00b7 {{chassis}}",
+              "refId": "B"
+            }
+          ],
+          "title": "Phases sum vs measured total: $chassis",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Seconds since the SB snapshot was loaded or handed off from the monitor replica. Stays <= --cache.sb-ttl (30s default) while the monitor replica is healthy or select refreshes succeed; sustained growth above the TTL with sb_replica_up=0 means stale enrichment is being served.",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": true
+              },
+              "decimals": 3,
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 16
+          },
+          "id": 64,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "ovn_port_metrics_sb_age_seconds{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"}",
+              "format": "time_series",
+              "instant": false,
+              "legendFormat": "{{chassis}} age",
+              "refId": "A"
+            }
+          ],
+          "title": "SB snapshot age",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Health of the persistent SB monitor replica per exporter: 1 = the replica is connected and holds a usable snapshot, 0 = monitor starting, temporarily reconnecting on the last cached snapshot, disabled (--cache.sb-monitor=false), or bypassed by --ovn.nb-endpoint (full SELECT fallback runs only with --cache.sb-select-fallback=true).",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": true
+              },
+              "decimals": 0,
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 16
+          },
+          "id": 65,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "min by (chassis) (ovn_port_metrics_sb_replica_up{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"})",
+              "format": "time_series",
+              "instant": false,
+              "legendFormat": "{{chassis}} replica up",
+              "refId": "A"
+            }
+          ],
+          "title": "SB replica up",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Scale of the cached SB snapshot: datapath and port object counts. A drop does not happen on transient disconnects (the exporter keeps serving the last valid cached snapshot, or falls back to selects when --cache.sb-select-fallback=true); steady growth tracks tenant growth.",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": true
+              },
+              "decimals": 0,
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 24
+          },
+          "id": 66,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "ovn_port_metrics_sb_objects{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"}",
+              "format": "time_series",
+              "instant": false,
+              "legendFormat": "{{chassis}} {{type}}",
+              "refId": "A"
+            }
+          ],
+          "title": "SB objects by type",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "How many series the exporter produced per scrape by section kind (router/vm/fip-router/interface/internal/table). The cardinality guard: watch for growth after tenant spikes or config changes (vm ports enabled, FIP enabled, new networks).",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": true
+              },
+              "decimals": 0,
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 24
+          },
+          "id": 67,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "ovn_port_metrics_series_emitted{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"}",
+              "format": "time_series",
+              "instant": false,
+              "legendFormat": "{{chassis}} {{kind}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Series emitted by kind",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Seconds since the exporter last completed a cycle (time() - last_scrape_timestamp). Normally ~0: the gauge is refreshed on every scrape. A series frozen at a growing value means the exporter process is up but its scrape loop is stuck; an absent series means the target is down (covered by the Down exporters table).",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": true
+              },
+              "decimals": 3,
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 32
+          },
+          "id": 68,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "13.2.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "time() - ovn_port_metrics_last_scrape_timestamp_seconds{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"}",
+              "format": "time_series",
+              "instant": false,
+              "legendFormat": "{{chassis}} staleness",
+              "refId": "A"
+            }
+          ],
+          "title": "Exporter staleness",
+          "type": "timeseries"
+        }
+      ],
+      "title": "Scrape internals",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Top-10 logical networks by dominant forwarded traffic leg (max over kind and direction per network, matching the Network rollups panel without router+vm or ingress+egress double counting). Requires --traffic.chassis-rollup (default on). Range topk re-evaluates at each step; switch this panel to bargauge or use the recording-rules dashboard for stable instant ranking.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 25,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "showValues": false,
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bps"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 12
+      },
+      "id": 71,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.2.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "topk(10, max by (environment, bundle, network) (sum by (environment, bundle, network, kind, direction) (8 * rate(ovn_network_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",kind=~\"router|vm\"}[$__rate_interval]))))",
+          "format": "time_series",
+          "instant": false,
+          "legendFormat": "{{network}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Top networks (bit/s)",
+      "type": "timeseries"
+    }
+  ],
+  "preload": false,
+  "refresh": "1m",
+  "schemaVersion": 42,
+  "tags": [
+    "ovn",
+    "openvswitch",
+    "networking"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allowCustomValue": true,
+        "current": {
+          "text": "prometheus",
+          "value": "prometheus"
+        },
+        "hide": 0,
+        "includeAll": false,
+        "label": "Datasource",
+        "multi": false,
+        "name": "datasource",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      },
+      {
+        "allValue": ".*",
+        "allowCustomValue": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(ovn_port_metrics_up, environment)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Environment",
+        "multi": true,
+        "name": "environment",
+        "options": [],
+        "query": "label_values(ovn_port_metrics_up, environment)",
+        "refresh": 1,
+        "regex": "",
+        "regexApplyTo": "value",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "allowCustomValue": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(ovn_port_metrics_up{environment=~\"$environment\"}, bundle)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Cluster",
+        "multi": true,
+        "name": "bundle",
+        "options": [],
+        "query": "label_values(ovn_port_metrics_up{environment=~\"$environment\"}, bundle)",
+        "refresh": 1,
+        "regex": "",
+        "regexApplyTo": "value",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "allowCustomValue": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(ovn_port_metrics_up{environment=~\"$environment\",bundle=~\"$bundle\"}, chassis)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Chassis",
+        "multi": true,
+        "name": "chassis",
+        "options": [],
+        "query": "label_values(ovn_port_metrics_up{environment=~\"$environment\",bundle=~\"$bundle\"}, chassis)",
+        "refresh": 1,
+        "regex": "",
+        "regexApplyTo": "value",
+        "skipUrlSync": false,
+        "sort": 0,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "allowCustomValue": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(ovn_port_info{kind=\"router\",environment=~\"$environment\",bundle=~\"$bundle\"}, router)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Router",
+        "multi": true,
+        "name": "router",
+        "options": [],
+        "query": "label_values(ovn_port_info{kind=\"router\",environment=~\"$environment\",bundle=~\"$bundle\"}, router)",
+        "refresh": 1,
+        "regex": "",
+        "regexApplyTo": "value",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query",
+        "description": "Logical routers present in ovn_port_info{kind=\"router\"} for the selected environment and bundle."
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5s",
+      "10s",
+      "30s",
+      "1m",
+      "5m",
+      "15m",
+      "30m",
+      "1h",
+      "2h",
+      "1d"
+    ]
+  },
+  "timezone": "browser",
+  "title": "OVN Port Metrics",
+  "uid": "ovn-port-metrics",
+  "version": 1,
+  "links": [
+    {
+      "asDropdown": false,
+      "icon": "external link",
+      "includeVars": true,
+      "keepTime": true,
+      "tags": [
+        "ovn"
+      ],
+      "targetBlank": false,
+      "title": "OVN dashboards",
+      "type": "dashboards"
+    }
+  ]
+}
