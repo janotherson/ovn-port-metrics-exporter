@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // FIP table auto-detection: resolve which OpenFlow tables of br-int carry
 // the per-FIP router-pipeline flows by fingerprinting the switch's LIVE
 // flows against the SB inventory.
@@ -25,8 +27,6 @@
 // reply packets are conntrack-rewritten at undnat and never reach the snat
 // commit table; measured live n_packets=0 there) — from the dnat/snat
 // commit tables at the same address matches.
-//
-// SPDX-License-Identifier: Apache-2.0
 package collector
 
 import (
