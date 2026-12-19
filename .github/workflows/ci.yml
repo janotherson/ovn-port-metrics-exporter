@@ -2,7 +2,16 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+    branches:
+      - main
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -38,13 +47,13 @@ jobs:
           version: latest
 
       - name: Test (race)
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -timeout=120s ./...
 
-      - name: Build Linux binaries
+      - name: Validate dashboard JSON
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/ovn-port-metrics-exporter .
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/loaddebug ./cmd/loaddebug
-          rm -f /tmp/ovn-port-metrics-exporter /tmp/loaddebug
+          for f in dashboards/*.json; do
+            python3 -m json.tool "$f" > /dev/null
+          done
 
       - name: Check SPDX license headers
         run: |
