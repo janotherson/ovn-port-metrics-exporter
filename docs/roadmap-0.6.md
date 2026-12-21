@@ -90,7 +90,7 @@ adapters supply only `PortAddresses` and `PortNetworkFallback`.
 - `State.SetCMS(CMS)` sets the adapter (defaults nil to `cmsNone{}`).
 - `State.Clone()` preserves `cms` via shallow struct copy.
 - `State.DisplayName(dp *Datapath) string` and `State.PortAddresses(p *Port) []string` delegate to `s.CMS()`.
-- `Loader.CMS CMS` and `Loader.NeedPortMAC bool` propagate to `sbReplica` and `buildSBState` / `loadSBWithOpts`.
+- `Loader.CMS CMS` and `Loader.NeedPortMAC bool` propagate to `sbReplica` and `buildSBStateWithCMS` / `loadSBWithOpts`.
 
 ## 4. Metric & Label Schema (`v0.6.0`)
 

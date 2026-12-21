@@ -214,7 +214,7 @@ stays SB-only:
   matches prevent datapath-group sharing); note that multiple Gateway Routers
   (`options:chassis`) sharing an identical `dnat_and_snat` `(external_ip, logical_ip)`
   rule merge into a `Logical_DP_Group` with an empty `logical_datapath` and are
-  excluded (either server-side in `select` or in `isFIPCandidateLFRow`/`buildFIPs`).
+  excluded (either server-side in `select` or in `parseLFRow`/`buildFIPsFromParsed`).
   Client-side Phase 1 filters out non-FIP rows inside those
   two stages, and a strict parser re-validates every row (statement-level single-IP
   `ct_dnat`/`ct_snat` actions, a single bare host address per `ip4.dst`/`ip6.dst`
@@ -425,7 +425,7 @@ flowchart LR
   - `State.DisplayName(dp *Datapath)` and `State.PortAddresses(p *Port)`
     delegate directly to `s.CMS()`.
   - `Loader.CMS` and `Loader.NeedPortMAC` (`(cfg.RouterPortsEnabled || cfg.VMPortsEnabled) && cfg.CMS == "none"`)
-    propagate to `sbReplica` and `buildSBState` / `loadSBWithOpts`, ensuring
+    propagate to `sbReplica` and `buildSBStateWithCMS` / `loadSBWithOpts`, ensuring
     `Port_Binding.mac` is included whenever `fipEnabled || needPortMAC` so native
     OVN router and VM `addresses` work without Neutron.
 - **`none` adapter (default — strictly native OVN):**
