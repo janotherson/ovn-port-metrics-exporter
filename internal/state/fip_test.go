@@ -523,7 +523,7 @@ func TestReplicaFIPGate(t *testing.T) {
 			"Logical_Flow": {
 				// 26.03-shaped rows: compound matches, the SB 21.8.0
 				// logical_datapath column. The replica Snapshot passes
-				// candidate rows under Logical_Flow; buildFIPs splits dnat/snat
+				// candidate rows under Logical_Flow; buildFIPsFromParsed splits dnat/snat
 				// client-side and resolves the pair through the join.
 				{"_uuid": []any{"uuid", "lf-dnat"}, "match": `ip && ip4.dst == 203.0.113.7 && inport == "lrp-4a2f"`,
 					"actions": "ct_dnat(10.0.0.5);", "logical_datapath": []any{"uuid", "dpr"}},

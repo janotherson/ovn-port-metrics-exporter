@@ -650,7 +650,7 @@ func TestLoaderSBAgeAndReplicaHealth(t *testing.T) {
 // TestReplicaApplyNormalizesMonitorBatches pins the monitor→select row
 // normalization: monitor batches key rows by UUID without a _uuid column,
 // v1 modify notifications carry per-column old/new pairs, and deletes
-// arrive as empty rows. buildSBState consumes select-format rows, so the
+// arrive as empty rows. buildSBStateWithCMS consumes select-format rows, so the
 // replica must normalize before storing; otherwise the snapshot silently
 // resolves zero ports while looking healthy.
 func TestReplicaApplyNormalizesMonitorBatches(t *testing.T) {

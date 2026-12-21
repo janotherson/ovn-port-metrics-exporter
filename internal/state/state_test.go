@@ -784,7 +784,7 @@ func TestRouterPortOptionsPeerAndIsLocalPortGuards(t *testing.T) {
 		t.Fatal("IsLocalPort must match requested-chassis when Chassis is empty")
 	}
 
-	// 3. buildSBState ignores empty Chassis _uuid so unbound ports cannot match.
+	// 3. buildSBStateWithCMS ignores empty Chassis _uuid so unbound ports cannot match.
 	f := newFakeOVSDB(t)
 	f.rows = map[string][]map[string]any{
 		"Chassis": {
