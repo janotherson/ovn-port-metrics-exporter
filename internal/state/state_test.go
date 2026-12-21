@@ -111,8 +111,6 @@ func (f *fakeOVSDB) respond(conn net.Conn, method string, params []any, id int) 
 	f.mu.Lock()
 	delay := f.delay
 	schemaVersion := f.schemaVersion
-	rowsMap := f.rows
-	opErr := f.opErr
 	f.mu.Unlock()
 
 	if delay > 0 {
@@ -139,8 +137,8 @@ func (f *fakeOVSDB) respond(conn net.Conn, method string, params []any, id int) 
 			f.lastOps = append(f.lastOps, op)
 		}
 	}
-	rowsMap = f.rows
-	opErr = f.opErr
+	rowsMap := f.rows
+	opErr := f.opErr
 	f.mu.Unlock()
 	results := make([]map[string]any, len(params)-1)
 	for i := range results {

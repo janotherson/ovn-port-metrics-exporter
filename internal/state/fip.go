@@ -296,23 +296,6 @@ func parseLFRow(r ovsdbclient.Row) parsedLF {
 	return p
 }
 
-// isFIPCandidateLFRow reports whether a Logical_Flow row is a FIP DNAT or SNAT
-// candidate worth retaining in the sbReplica row map and inspecting in buildFIPs.
-func isFIPCandidateLFRow(r ovsdbclient.Row) bool {
-	return parseLFRow(r).isCandidate()
-}
-
-// buildFIPs joins the Logical_Flow dnat+snat rows into FIP records.
-func (s *State) buildFIPs(lfRows []ovsdbclient.Row, dpByUUID map[string]*Datapath) {
-	parsed := make([]parsedLF, 0, len(lfRows))
-	for _, r := range lfRows {
-		if p := parseLFRow(r); p.isCandidate() && p.dpUUID != "" {
-			parsed = append(parsed, p)
-		}
-	}
-	s.buildFIPsFromParsed(parsed, dpByUUID)
-}
-
 // buildFIPsFromParsed joins pre-parsed Logical_Flow dnat+snat halves into FIP
 // records. A FIP is kept only when BOTH sides of the translation pair are
 // present with the same (datapath, internal, fip) triple — a real

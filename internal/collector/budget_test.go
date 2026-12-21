@@ -85,7 +85,7 @@ func startSlowFakeOVS(t *testing.T, sock string, delay time.Duration, calls *ato
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				dec := json.NewDecoder(conn)
 				enc := json.NewEncoder(conn)
 				for {

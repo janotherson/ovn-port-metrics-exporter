@@ -421,12 +421,6 @@ func buildStateFromParsed(
 	return st, nil
 }
 
-// buildSBState builds the indexed State from raw SB table rows (shared by
-// the one-shot select path and unit tests).
-func buildSBState(res map[string][]ovsdbclient.Row) (*State, error) {
-	return buildSBStateWithCMS(res, nil)
-}
-
 func buildSBStateWithCMS(res map[string][]ovsdbclient.Row, cms CMS) (*State, error) {
 	encaps := make(map[string]string, len(res["Encap"]))
 	for _, r := range res["Encap"] {

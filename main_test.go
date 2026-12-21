@@ -162,7 +162,7 @@ func startFakeSBUnix(t *testing.T, sock string) {
 				return
 			}
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				dec := json.NewDecoder(c)
 				enc := json.NewEncoder(c)
 				for {
@@ -254,7 +254,7 @@ func TestBuildMuxInFlightSemaphore(t *testing.T) {
 				return
 			}
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				dec := json.NewDecoder(c)
 				enc := json.NewEncoder(c)
 				for {
