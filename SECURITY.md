@@ -7,7 +7,7 @@ Security fixes are maintained for the active release branches:
 | Branch / Release Line | Supported |
 |---|---|
 | `0.6.x` (`main`, pluggable CMS adapters / unified schema) | Yes |
-| `0.5.x` (`main`) | Yes |
+| `0.5.x` | Yes |
 | `< 0.5` | No |
 
 ## Reporting a Vulnerability

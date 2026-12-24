@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.6.0 (unreleased)
+## v0.6.0 (2026-12-24)
 
 Breaking release separating CMS metadata enrichment from the OVN core behind explicit pluggable adapters (`--cms`) and unifying the Prometheus metric and label schema. See [`docs/migration-0.6.md`](docs/migration-0.6.md) for the complete `0.5.x` -> `0.6.0` upgrade guide, rename tables, and PromQL migration examples.
 
@@ -22,7 +22,6 @@ Breaking release separating CMS metadata enrichment from the OVN core behind exp
 
 - **Slimmed `CMS` interface**: replaced per-adapter router-port traversal with `PortNetworkFallback` and `Labels() LabelSchema`, hoisting shared `RouterPortAddresses` / `RouterPortNetwork` traversal into `State` (`internal/state/model.go`).
 - **Decomposed package layouts**: split monolithic files into `internal/state/{model,sb,ovs,loader,cms,fip,replica}.go` and `internal/collector/{exporter,scrape,emit_traffic,emit_bridge,netdev,fip_detector,warn,fiptables_detect,tableinfo}.go`.
-
 - **BREAKING (`--cms` default):** `--cms` defaults to `"none"`, which disables OpenStack heuristics (`neutron:*`, `lrp-<uuid>`, `external_ids:name2`, `octavia*`, `compute:*`) and omits CMS-scoped labels from metric label sets. OpenStack deployments must set `--cms=openstack` (or `ORE_CMS=openstack`).
 - **BREAKING (`--traffic.chassis-rollup` default):** flipped `--traffic.chassis-rollup` (`ORE_TRAFFIC_CHASSIS_ROLLUP`) default from `true` to `false` (opt-in in favor of `recording-rules/ovn-port-metrics.rules.yaml`); gates `ovn_router_traffic_*` and `ovn_network_traffic_*`.
 - **BREAKING (inventory split):** split `ovn_port_info` into `ovn_router_port_info{chassis,router,port,network,addresses[,ext_gw]}` and `ovn_vm_port_info{chassis,port,network,addresses[,project_id,device_id,fip]}`; CMS-scoped labels are emitted only under `--cms=openstack`.
