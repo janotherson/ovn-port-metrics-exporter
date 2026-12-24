@@ -4,7 +4,7 @@ package collector
 
 import (
 	"io"
-	"log"
+	"log/slog"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -18,7 +18,7 @@ import (
 // successful load (no endpoint to report yet).
 func TestSBEndpointInfoEmitted(t *testing.T) {
 	cfg := &config.Config{} // all sections disabled: serverless scrape
-	e := New(cfg, log.New(io.Discard, "test ", 0))
+	e := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	// Before any successful load: no endpoint series.
 	if got := e.loader.SBEndpoint(); got != "" {

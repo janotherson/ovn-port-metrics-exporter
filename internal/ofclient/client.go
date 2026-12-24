@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 )
 
 // OpenFlow 1.3 wire constants.
@@ -55,6 +56,8 @@ const (
 	oxmConjID   = 0x00014A04 // NXM_NX_CONJ_ID class 0x0001 field 37 len 4
 	oxmIPv4Src  = 0x80001604 // OXM_OF_IPV4_SRC class 0x8000 field 11 len 4
 	oxmIPv4Dst  = 0x80001804 // OXM_OF_IPV4_DST class 0x8000 field 12 len 4
+	oxmIPv6Src  = 0x80003410 // OXM_OF_IPV6_SRC class 0x8000 field 26 len 16
+	oxmIPv6Dst  = 0x80003610 // OXM_OF_IPV6_DST class 0x8000 field 27 len 16
 )
 
 // OXM is a decoded match: OXM header -> payload bytes.
@@ -111,6 +114,46 @@ func ipv4(m OXM, field uint32) (string, bool) {
 		return "", false
 	}
 	return net.IP(b).String(), true
+}
+
+// IPv6Src returns the matched source IPv6 address in canonical RFC 5952 form
+// if the match is an exact (unmasked) IPv6 source constraint. Masked prefix
+// matches (the has-mask OXM header 0x80003520) and IPv4-mapped IPv6 addresses
+// return false: the per-FIP join only consumes exact /128 IPv6 matches.
+func (m OXM) IPv6Src() (string, bool) { return ipv6(m, oxmIPv6Src) }
+
+// IPv6Dst is IPv6Src for the destination address (masked header 0x80003720
+// returns false).
+func (m OXM) IPv6Dst() (string, bool) { return ipv6(m, oxmIPv6Dst) }
+
+func ipv6(m OXM, field uint32) (string, bool) {
+	b, ok := m[field]
+	if !ok || len(b) != 16 {
+		return "", false
+	}
+	addr := netip.AddrFrom16([16]byte(b))
+	if addr.Is4In6() {
+		return "", false
+	}
+	return addr.String(), true
+}
+
+// IPSrc returns the exact matched source IP address, checking IPv4 first and
+// then IPv6.
+func (m OXM) IPSrc() (string, bool) {
+	if ip, ok := m.IPv4Src(); ok {
+		return ip, true
+	}
+	return m.IPv6Src()
+}
+
+// IPDst returns the exact matched destination IP address, checking IPv4 first
+// and then IPv6.
+func (m OXM) IPDst() (string, bool) {
+	if ip, ok := m.IPv4Dst(); ok {
+		return ip, true
+	}
+	return m.IPv6Dst()
 }
 
 // FlowStat is a decoded ofp_flow_stats entry.

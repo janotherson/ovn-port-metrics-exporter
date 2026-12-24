@@ -5,7 +5,8 @@ package collector
 import (
 	"bytes"
 	"encoding/binary"
-	"log"
+	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,9 +65,10 @@ func fipTestState(withNeutron bool) *state.State {
 // addresses known to the SB Logical_Flow inventory, and switches' tables
 // never match.
 func TestEmitFIPRouterAttribution(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true, TableFIPDnat: 16, TableFIPSnat: 48},
-		log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack", Chassis: "ch", FIPEnabled: true, TableFIPDnat: 16, TableFIPSnat: 48},
+		slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	st := fipTestState(true)
+	st.SetCMS(e.cms)
 
 	routerMeta := make([]byte, 8)
 	binary.BigEndian.PutUint64(routerMeta, 7)
@@ -116,31 +118,31 @@ func TestEmitFIPRouterAttribution(t *testing.T) {
 	seenByts := map[string]bool{}
 	for _, m := range collectNamed(t, ch) {
 		l := labels(m.d)
-		if m.desc != e.fipRPkts && m.desc != e.fipRByts {
+		if m.desc != e.fipPkts && m.desc != e.fipByts {
 			t.Fatalf("unexpected metric family emitted")
 		}
-		if l["router"] != "neutron-r1" || l["fip"] != "203.0.113.7" || l["project"] != "proj-1" {
-			t.Errorf("unexpected fip-router labels: %v", l)
+		if l["router"] != "neutron-r1" || l["fip"] != "203.0.113.7" || l["project_id"] != "proj-1" {
+			t.Errorf("unexpected fip labels: %v", l)
 		}
 		dir := l["direction"]
 		switch m.desc {
-		case e.fipRPkts:
+		case e.fipPkts:
 			w, ok := wantPkts[dir]
 			if !ok {
 				t.Fatalf("unexpected direction %q", dir)
 			}
 			seenPkts[dir] = true
 			if got := m.d.GetCounter().GetValue(); got != w {
-				t.Errorf("fip-router %s packets = %v, want %v", dir, got, w)
+				t.Errorf("fip %s packets = %v, want %v", dir, got, w)
 			}
-		case e.fipRByts:
+		case e.fipByts:
 			w, ok := wantByts[dir]
 			if !ok {
 				t.Fatalf("unexpected direction %q", dir)
 			}
 			seenByts[dir] = true
 			if got := m.d.GetCounter().GetValue(); got != w {
-				t.Errorf("fip-router %s bytes = %v, want %v", dir, got, w)
+				t.Errorf("fip %s bytes = %v, want %v", dir, got, w)
 			}
 		}
 	}
@@ -149,45 +151,66 @@ func TestEmitFIPRouterAttribution(t *testing.T) {
 	}
 }
 
-// TestEmitFIPRouterVanillaOvn pins graceful degradation: without neutron
-// external_ids the same series are emitted with EMPTY metadata labels
-// (identical label set — the metric identity never depends on the
-// landscape).
+// TestEmitFIPRouterVanillaOvn pins CMS-scoped FIP labels: under --cms=none
+// the OpenStack labels are omitted completely while core OVN labels (including
+// fip) remain; under --cms=openstack on a landscape without neutron
+// external_ids, the OpenStack labels are present with empty values.
 func TestEmitFIPRouterVanillaOvn(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(os.Stderr, "test ", 0))
-	st := fipTestState(false)
 	routerMeta := make([]byte, 8)
 	binary.BigEndian.PutUint64(routerMeta, 7)
 	dst := make([]byte, 4)
 	binary.BigEndian.PutUint32(dst, 0xcb007107)
-	res := &scrapeResult{
-		st:      st,
-		fipDnat: []ofclient.FlowStat{{PacketCount: 9, ByteCount: 90, HasNAT: true, Match: ofclient.OXM{0x80000408: routerMeta, 0x80001804: dst}}},
-	}
-	ch := make(chan prometheus.Metric, 32)
-	go func() {
-		n := e.emitFIPRouter(ch, res, "ch")
-		n += e.emitFIPInfo(ch, res, "ch")
-		if n != 3 {
-			t.Errorf("emitFIPRouter+Info = %d series, want 3 (2 traffic + 1 info)", n)
-		}
-		close(ch)
-	}()
-	seen := 0
-	for _, m := range collectNamed(t, ch) {
-		seen++
-		l := labels(m.d)
-		for _, name := range []string{"project", "port_name", "entry_kind", "device_id"} {
-			if got := l[name]; got != "" {
-				t.Errorf("label %q = %q, want empty on a non-neutron landscape", name, got)
+
+	for _, tc := range []struct {
+		cms           string
+		wantOSPresent bool
+	}{
+		{"none", false},
+		{"openstack", true},
+	} {
+		t.Run("cms="+tc.cms, func(t *testing.T) {
+			e := New(&config.Config{CMS: tc.cms, Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+			defer e.Close()
+			st := fipTestState(false)
+			st.SetCMS(e.cms)
+			res := &scrapeResult{
+				st:      st,
+				fipDnat: []ofclient.FlowStat{{PacketCount: 9, ByteCount: 90, HasNAT: true, Match: ofclient.OXM{0x80000408: routerMeta, 0x80001804: dst}}},
 			}
-		}
-		if l["fip"] != "203.0.113.7" {
-			t.Errorf("core OVN labels must survive without neutron: %v", l)
-		}
-	}
-	if seen != 3 {
-		t.Fatalf("expected 3 series (2 traffic + 1 info), got %d", seen)
+			ch := make(chan prometheus.Metric, 32)
+			go func() {
+				n := e.emitFIPRouter(ch, res, "ch")
+				n += e.emitFIPInfo(ch, res, "ch")
+				if n != 3 {
+					t.Errorf("emitFIPRouter+Info = %d series, want 3 (2 traffic + 1 info)", n)
+				}
+				close(ch)
+			}()
+			seen := 0
+			for _, m := range collectNamed(t, ch) {
+				seen++
+				l := labels(m.d)
+				osNames := []string{"project_id"}
+				if m.desc == e.fipInfo {
+					osNames = []string{"project_id", "port_name", "entry_kind", "device_id"}
+				}
+				for _, name := range osNames {
+					got, present := l[name]
+					if present != tc.wantOSPresent {
+						t.Errorf("label %q present=%v, want %v (labels=%v)", name, present, tc.wantOSPresent, l)
+					}
+					if present && got != "" {
+						t.Errorf("label %q = %q, want empty on a non-neutron landscape", name, got)
+					}
+				}
+				if l["fip"] != "203.0.113.7" {
+					t.Errorf("core OVN labels must survive without neutron: %v", l)
+				}
+			}
+			if seen != 3 {
+				t.Fatalf("expected 3 series (2 traffic + 1 info), got %d", seen)
+			}
+		})
 	}
 }
 
@@ -195,7 +218,7 @@ func TestEmitFIPRouterVanillaOvn(t *testing.T) {
 // the SB Logical_Flow join has not matched yet) emits ZERO traffic series
 // — absence, not zeros — and zero info series.
 func TestEmitFIPRouterEmptyInventory(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	st := fipTestState(true)
 	st.FIPs = nil
 	st.FIPsByLogicalIP = map[string][]int{}
@@ -225,7 +248,7 @@ func TestEmitFIPRouterEmptyInventory(t *testing.T) {
 
 // TestCollectFIPRouterUpGating pins the Collect-level section contract:
 // with --traffic.fip and a dead OF mgmt socket the section degrades to
-// up{kind="fip-router"}=0 (alertable), with the flag off no fip-router
+// up{section="fip"}=0 (alertable), with the flag off no fip
 // series are emitted at all (a disabled section emits nothing).
 func TestCollectFIPRouterUpGating(t *testing.T) {
 	// Dead OVS rundir: the OVS DB and the bridge mgmt socket are both
@@ -237,40 +260,40 @@ func TestCollectFIPRouterUpGating(t *testing.T) {
 		FIPEnabled:   true,
 		TableFIPDnat: 16, TableFIPSnat: 48,
 	}
-	e := New(cfg, log.New(os.Stderr, "test ", 0))
+	e := New(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	ch := make(chan prometheus.Metric, 128)
 	go func() {
 		e.Collect(ch)
 		close(ch)
 	}()
-	var sawFipRouterUp bool
+	var sawFipUp bool
 	for _, m := range collectNamed(t, ch) {
 		l := labels(m.d)
-		if l["kind"] == "fip-router" {
+		if l["section"] == "fip" {
 			if m.desc == e.up {
-				sawFipRouterUp = true
+				sawFipUp = true
 				if m.d.GetGauge().GetValue() != 0 {
-					t.Error("up{kind=fip-router} must be 0 on a dead mgmt socket")
+					t.Error("up{section=fip} must be 0 on a dead mgmt socket")
 				}
 			}
 		}
 	}
-	if !sawFipRouterUp {
-		t.Fatal("with --traffic.fip the section must emit up{kind=fip-router}")
+	if !sawFipUp {
+		t.Fatal("with --traffic.fip the section must emit up{section=fip}")
 	}
 
-	// Flag off: no fip-router series whatsoever (up, series_emitted or
+	// Flag off: no fip series whatsoever (up, series_emitted or
 	// otherwise) — a disabled section emits nothing.
 	cfg.FIPEnabled = false
-	e = New(cfg, log.New(os.Stderr, "test ", 0))
+	e = New(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	ch = make(chan prometheus.Metric, 128)
 	go func() {
 		e.Collect(ch)
 		close(ch)
 	}()
 	for _, m := range collectNamed(t, ch) {
-		if l := labels(m.d); l["kind"] == "fip-router" {
-			t.Fatalf("flag off must emit no fip-router series, got %v", l)
+		if l := labels(m.d); l["section"] == "fip" {
+			t.Fatalf("flag off must emit no fip series, got %v", l)
 		}
 	}
 }
@@ -283,7 +306,7 @@ func TestCollectFIPRouterUpGating(t *testing.T) {
 func TestWarnFIPInventoryEmpty(t *testing.T) {
 	newExporter := func() (*Exporter, *bytes.Buffer) {
 		var buf bytes.Buffer
-		e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(&buf, "test ", 0))
+		e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(&buf, nil)))
 		return e, &buf
 	}
 	const wantMsg = "per-FIP inventory is empty while the section is healthy (up=1)"
@@ -334,11 +357,15 @@ func TestWarnFIPInventoryEmpty(t *testing.T) {
 	}
 }
 
-// TestEntryKind pins the device_owner classification used by ovn_fip_info:
-// octavia* -> lb (device_id is the LB id), compute:* -> vm, everything
-// else (non-OpenStack landscapes) -> "". Matching is case-insensitive:
-// octavia writes "Octavia" (capital O) into the SB external_ids.
+// TestEntryKind pins the device_owner classification used by ovn_fip_info
+// under --cms=openstack: octavia* -> lb (device_id is the LB id),
+// compute:* -> vm, everything else -> "". Matching is case-insensitive:
+// octavia writes the owner as "Octavia" (capital O) into the SB external_ids.
 func TestEntryKind(t *testing.T) {
+	cms, err := state.NewCMS("openstack")
+	if err != nil {
+		t.Fatalf("NewCMS(openstack): %v", err)
+	}
 	cases := map[string]string{
 		"octavia:lb":               "lb",
 		"octavia:ovn:lb":           "lb",
@@ -354,8 +381,9 @@ func TestEntryKind(t *testing.T) {
 		"baremetal:none":           "",
 	}
 	for owner, want := range cases {
-		if got := entryKind(owner); got != want {
-			t.Errorf("entryKind(%q) = %q, want %q", owner, got, want)
+		vals := cms.FIPInfoValues(&state.Port{ExternalIDs: map[string]string{"neutron:device_owner": owner}})
+		if got := vals[2]; got != want {
+			t.Errorf("entry_kind(%q) = %q, want %q", owner, got, want)
 		}
 	}
 }
@@ -408,7 +436,8 @@ func TestEmitFIPInfoVirtualVIP(t *testing.T) {
 
 	collectInfo := func(t *testing.T, st *state.State) []namedMetric {
 		t.Helper()
-		e := New(&config.Config{Chassis: "test-ch", FIPEnabled: true}, log.New(os.Stderr, "test ", 0))
+		e := New(&config.Config{CMS: "openstack", Chassis: "test-ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+		st.SetCMS(e.cms)
 		res := &scrapeResult{st: st, fipROK: true}
 		ch := make(chan prometheus.Metric, 32)
 		go func() {
@@ -429,7 +458,7 @@ func TestEmitFIPInfoVirtualVIP(t *testing.T) {
 			"entry_kind": "lb",
 			"device_id":  "lb-uuid-1",
 			"port_name":  "octavia-lb-1",
-			"project":    "proj-1",
+			"project_id": "proj-1",
 			"fip":        "203.0.113.7",
 			"logical_ip": "10.0.0.5",
 		}
@@ -468,7 +497,7 @@ func TestEmitFIPInfoVirtualVIP(t *testing.T) {
 // the populated chassis column, and the deduplication of duplicate FIP
 // inventory rows in emitFIPInfo.
 func TestEmitFIPInfoVirtualAndDedupAndRouterScoping(t *testing.T) {
-	e := New(&config.Config{Chassis: "test-ch", FIPEnabled: true}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack", Chassis: "test-ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	st := &state.State{
 		ChassisID:         "test-ch",
 		ChassisNameByUUID: map[string]string{"c-uuid": "test-ch"},
@@ -490,6 +519,7 @@ func TestEmitFIPInfoVirtualAndDedupAndRouterScoping(t *testing.T) {
 			{RouterDPKey: 1, RouterName: "r1", ExternalIP: "203.0.113.11", LogicalIP: "10.0.0.5"},
 		},
 	}
+	st.SetCMS(e.cms)
 	lsp1 := &state.Port{UUID: "lsp1", LogicalPort: "lsp-r1", Type: "router", DPKey: 5}
 	lsp2 := &state.Port{UUID: "lsp2", LogicalPort: "lsp-r2", Type: "router", DPKey: 6}
 	vip1 := &state.Port{
@@ -507,8 +537,8 @@ func TestEmitFIPInfoVirtualAndDedupAndRouterScoping(t *testing.T) {
 	st.PortByName["vip1"] = vip1
 	st.PortByName["vm2"] = vm2
 
-	if proj := fipProject(st, st.FIPs[0]); proj != "proj-1" {
-		t.Fatalf("fipProject = %q, want proj-1 (must not leak proj-2 from unrelated router)", proj)
+	if vals := e.cms.FIPTrafficValues(st, st.FIPs[0]); len(vals) != 1 || vals[0] != "proj-1" {
+		t.Fatalf("FIPTrafficValues = %v, want [proj-1] (must not leak proj-2 from unrelated router)", vals)
 	}
 
 	ch := make(chan prometheus.Metric, 16)
@@ -525,7 +555,7 @@ func TestEmitFIPInfoVirtualAndDedupAndRouterScoping(t *testing.T) {
 	}
 	for _, m := range metrics {
 		l := labels(m.d)
-		if l["port"] != "vip1" || l["project"] != "proj-1" || l["entry_kind"] != "lb" {
+		if l["port"] != "vip1" || l["project_id"] != "proj-1" || l["entry_kind"] != "lb" {
 			t.Fatalf("unexpected labels: %v", l)
 		}
 	}
@@ -537,7 +567,7 @@ func TestEmitFIPInfoVirtualAndDedupAndRouterScoping(t *testing.T) {
 // `vc == ChassisID` comparison would match "" == "" and emit an inventory
 // series for an entry point realized nowhere.
 func TestEmitFIPInfoEmptyChassisNoVirtualEmit(t *testing.T) {
-	e := New(&config.Config{Chassis: "test-ch", FIPEnabled: true}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{Chassis: "test-ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	vip := &state.Port{
 		UUID: "v1", LogicalPort: "vip1", Type: "virtual", DPKey: 5,
 		ExternalIDs: map[string]string{"neutron:project_id": "proj-1", "neutron:device_owner": "Octavia:lb"},
@@ -575,7 +605,7 @@ func TestEmitFIPInfoEmptyChassisNoVirtualEmit(t *testing.T) {
 }
 
 func TestFIPMetricsDecoupledFromSBAndGatedOnDumpSuccess(t *testing.T) {
-	e := New(&config.Config{Chassis: "test-ch", FIPEnabled: true}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{Chassis: "test-ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	defer e.loader.Close()
 
 	// Case 1: SB failed (fipROK=false, st=nil) while both FIP OF dumps succeeded.
@@ -646,11 +676,11 @@ func TestFIPMetricsDecoupledFromSBAndGatedOnDumpSuccess(t *testing.T) {
 
 func TestWarnFIPZeroRawLFRowsSmokeCheck(t *testing.T) {
 	const zeroLFWarn = "SB Logical_Flow monitor/select returned 0 rows while logical routers exist"
-	const recoveredInfo = "[info] SB Logical_Flow filter recovered (received 4 raw rows)"
+	const recoveredInfo = "SB Logical_Flow filter recovered (received 4 raw rows)"
 
 	newExporter := func() (*Exporter, *bytes.Buffer) {
 		var buf bytes.Buffer
-		e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, log.New(&buf, "", 0))
+		e := New(&config.Config{Chassis: "ch", FIPEnabled: true}, slog.New(slog.NewTextHandler(&buf, nil)))
 		return e, &buf
 	}
 	stateWithRouters := func(routers bool, rawLF int) *state.State {
@@ -707,7 +737,7 @@ func TestWarnFIPZeroRawLFRowsSmokeCheck(t *testing.T) {
 
 func TestEmitSBObjectsFIPCounts(t *testing.T) {
 	collectSBObjects := func(fipEnabled bool) map[string]float64 {
-		e := New(&config.Config{Chassis: "test-ch", FIPEnabled: fipEnabled}, log.New(os.Stderr, "test ", 0))
+		e := New(&config.Config{Chassis: "test-ch", FIPEnabled: fipEnabled}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 		defer e.loader.Close()
 		res := &scrapeResult{
 			sbLoaded: true,
@@ -756,4 +786,100 @@ func TestEmitSBObjectsFIPCounts(t *testing.T) {
 	if withoutFIP["datapath"] != 2 || withoutFIP["port"] != 5 {
 		t.Fatalf("sb_objects base counts when FIPEnabled=false = %v", withoutFIP)
 	}
+}
+
+func fipIPv6TestState() *state.State {
+	vm := &state.Port{
+		UUID: "v6", LogicalPort: "vm-v6", TunnelKey: 9, DPKey: 5, Chassis: "c-uuid",
+		Addresses: []string{"fd00::5"},
+	}
+	return &state.State{
+		ChassisID:         "test-ch",
+		ChassisNameByUUID: map[string]string{"c-uuid": "test-ch"},
+		Datapaths: map[uint64]*state.Datapath{
+			5: {TunnelKey: 5, Type: "logical-switch", Name: "n", Name2: "probe-net-v6"},
+			7: {TunnelKey: 7, Type: "logical-router", Name: "neutron-r1"},
+		},
+		PortByKey: map[state.DPPortKey]*state.Port{
+			{DPKey: 5, PortKey: 9}: vm,
+		},
+		PortByName: map[string]*state.Port{"vm-v6": vm},
+		IfByOfPort: map[int64]string{9: "vm-v6"},
+		PortsByIP:  map[string][]string{"fd00::5": {"vm-v6"}},
+		FIPs: []state.FIP{
+			{RouterDPKey: 7, RouterName: "neutron-r1", ExternalIP: "2001:db8::7", LogicalIP: "fd00::5"},
+		},
+		FIPsByLogicalIP:  map[string][]int{"fd00::5": {0}},
+		FIPsByExternalIP: map[string][]int{"2001:db8::7": {0}},
+	}
+}
+
+func TestEmitFIPRouterAndInfoIPv6(t *testing.T) {
+	e := New(&config.Config{CMS: "none", Chassis: "ch", FIPEnabled: true, TableFIPDnat: 13, TableFIPSnat: 49},
+		slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	defer e.Close()
+	st := fipIPv6TestState()
+	st.SetCMS(e.cms)
+
+	routerMeta := make([]byte, 8)
+	binary.BigEndian.PutUint64(routerMeta, 7)
+	extIP := ip6b("2001:db8::7")
+	logIP := ip6b("fd00::5")
+	otherIP := ip6b("2001:db8::99")
+
+	res := &scrapeResult{
+		st: st,
+		fipDnat: []ofclient.FlowStat{
+			{PacketCount: 11, ByteCount: 1100, HasNAT: true, Match: ofclient.OXM{0x80000408: routerMeta, 0x80003610: extIP}},
+			// Unknown IPv6 dst: ignored.
+			{PacketCount: 5, ByteCount: 500, HasNAT: true, Match: ofclient.OXM{0x80000408: routerMeta, 0x80003610: otherIP}},
+			// Commit-shaped NAT(dst=...): ignored.
+			{PacketCount: 7, ByteCount: 700, HasNAT: true, NATDst: true, Match: ofclient.OXM{0x80000408: routerMeta, 0x80003610: extIP}},
+		},
+		fipSnat: []ofclient.FlowStat{
+			{PacketCount: 8, ByteCount: 800, HasNAT: true, Match: ofclient.OXM{0x80000408: routerMeta, 0x80003410: logIP}},
+		},
+	}
+
+	ch := make(chan prometheus.Metric, 32)
+	go func() {
+		n := e.emitFIPRouter(ch, res, "ch")
+		n += e.emitFIPInfo(ch, res, "ch")
+		if n != 5 {
+			t.Errorf("emitFIPRouter+Info IPv6 = %d series, want 5 (4 traffic + 1 info)", n)
+		}
+		close(ch)
+	}()
+
+	gotPkts := map[string]float64{}
+	gotInfo := 0
+	for _, m := range collectNamed(t, ch) {
+		l := labels(m.d)
+		switch m.desc {
+		case e.fipPkts:
+			if l["fip"] != "2001:db8::7" {
+				t.Errorf("fip label = %q, want 2001:db8::7", l["fip"])
+			}
+			gotPkts[l["direction"]] = m.d.GetCounter().GetValue()
+		case e.fipInfo:
+			gotInfo++
+			if l["fip"] != "2001:db8::7" || l["logical_ip"] != "fd00::5" || l["port"] != "vm-v6" {
+				t.Errorf("unexpected IPv6 fip info labels: %v", l)
+			}
+		}
+	}
+	if gotPkts["ingress"] != 11 || gotPkts["egress"] != 8 {
+		t.Fatalf("IPv6 fip packets = %v, want ingress=11 egress=8", gotPkts)
+	}
+	if gotInfo != 1 {
+		t.Fatalf("IPv6 fip info count = %d, want 1", gotInfo)
+	}
+}
+
+func ip6b(ip string) []byte {
+	parsed := net.ParseIP(ip).To16()
+	if parsed == nil {
+		panic("invalid IPv6: " + ip)
+	}
+	return parsed
 }

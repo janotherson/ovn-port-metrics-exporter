@@ -1,5 +1,6 @@
 // Package ovsdbclient implements a minimal RFC 7047 (OVSDB) JSON-RPC client
-// over unix sockets, sufficient for stateless SELECT queries.
+// over unix, tcp, or ssl sockets, sufficient for stateless SELECT queries and
+// persistent monitor subscriptions.
 //
 // SPDX-License-Identifier: Apache-2.0
 package ovsdbclient
@@ -7,6 +8,7 @@ package ovsdbclient
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,18 +38,46 @@ type request struct {
 	ID     int    `json:"id"`
 }
 
-// dialContext connects to an OVSDB endpoint: "unix:<path>" or "tcp:<host>:<port>".
-// Any other scheme (e.g. "ssl:") is rejected with an explicit error instead
-// of being silently misinterpreted.
+// dialContext connects to an OVSDB endpoint: "unix:<path>", "tcp:<host>:<port>",
+// or "ssl:<host>:<port>" using default TLS settings.
 func dialContext(ctx context.Context, endpoint string) (net.Conn, error) {
+	return dialContextWithTLS(ctx, endpoint, nil)
+}
+
+// dialContextWithTLS connects to an OVSDB endpoint: "unix:<path>",
+// "tcp:<host>:<port>", or "ssl:<host>:<port>". Any other scheme is rejected
+// with an explicit error instead of being silently misinterpreted.
+func dialContextWithTLS(ctx context.Context, endpoint string, tlsCfg *tls.Config) (net.Conn, error) {
 	var network, addr string
 	switch {
+	case strings.HasPrefix(endpoint, "ssl:"):
+		addr = strings.TrimPrefix(endpoint, "ssl:")
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid OVSDB ssl endpoint %q: %w", endpoint, err)
+		}
+		var cfg *tls.Config
+		if tlsCfg != nil {
+			cfg = tlsCfg.Clone()
+		} else {
+			cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		if cfg.MinVersion < tls.VersionTLS12 {
+			cfg.MinVersion = tls.VersionTLS12
+		}
+		if cfg.ServerName == "" {
+			cfg.ServerName = host
+		}
+		return (&tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+			Config:    cfg,
+		}).DialContext(ctx, "tcp", addr)
 	case strings.HasPrefix(endpoint, "tcp:"):
 		network, addr = "tcp", strings.TrimPrefix(endpoint, "tcp:")
 	case strings.HasPrefix(endpoint, "unix:"):
 		network, addr = "unix", strings.TrimPrefix(endpoint, "unix:")
 	default:
-		return nil, fmt.Errorf("unsupported OVSDB endpoint %q: want unix:<path> or tcp:<host>:<port>", endpoint)
+		return nil, fmt.Errorf("unsupported OVSDB endpoint %q: want unix:<path>, tcp:<host>:<port>, or ssl:<host>:<port>", endpoint)
 	}
 	return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
 }
@@ -59,10 +89,16 @@ func dialContext(ctx context.Context, endpoint string) (net.Conn, error) {
 // clamping the connection deadline to the earlier of the per-call 30s bound
 // and the ctx deadline; a pre-canceled context fails before dialing.
 func SelectMultiContext(ctx context.Context, endpoint, database string, ops map[string]map[string]any) (map[string][]Row, error) {
+	return SelectMultiContextWithTLS(ctx, endpoint, nil, database, ops)
+}
+
+// SelectMultiContextWithTLS is SelectMultiContext with an optional TLS
+// configuration used when endpoint uses the "ssl:" scheme.
+func SelectMultiContextWithTLS(ctx context.Context, endpoint string, tlsCfg *tls.Config, database string, ops map[string]map[string]any) (map[string][]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("scrape budget exceeded: %w", err)
 	}
-	conn, err := dialContext(ctx, endpoint)
+	conn, err := dialContextWithTLS(ctx, endpoint, tlsCfg)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("scrape budget exceeded: %w", ctxErr)
@@ -162,10 +198,16 @@ func formatRPCError(raw json.RawMessage) string {
 // served at the endpoint (RFC 7047 get_schema), bounded by ctx.
 // Best-effort diagnostics only.
 func SchemaVersionContext(ctx context.Context, endpoint, database string) (string, error) {
+	return SchemaVersionContextWithTLS(ctx, endpoint, nil, database)
+}
+
+// SchemaVersionContextWithTLS is SchemaVersionContext with an optional TLS
+// configuration used when endpoint uses the "ssl:" scheme.
+func SchemaVersionContextWithTLS(ctx context.Context, endpoint string, tlsCfg *tls.Config, database string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("scrape budget exceeded: %w", err)
 	}
-	conn, err := dialContext(ctx, endpoint)
+	conn, err := dialContextWithTLS(ctx, endpoint, tlsCfg)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", fmt.Errorf("scrape budget exceeded: %w", ctxErr)

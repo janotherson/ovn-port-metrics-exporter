@@ -2,8 +2,8 @@
 
 This document records the OpenFlow layout the exporter relies on for the
 L2/L3 per-port accounting. The router-pipeline tables used by the FIP
-accounting (`lr_in_unsnat` / `lr_out_undnat`) are auto-detected from the
-live flows (`13/46` on OVN 24.03, `13/49` on OVN 26.03).
+accounting (`ovn_fip_traffic_*`, stages `lr_in_unsnat` / `lr_out_undnat`) are
+auto-detected from the live flows (`13/46` on OVN 24.03, `13/49` on OVN 26.03).
 All statements were verified with iperf between live VMs and by cross-checking
 exporter counters against iperf bytes (all four legs of a routed path match
 within ~0.2%; the residual is L2 framing overhead).
@@ -16,8 +16,10 @@ within ~0.2%; the residual is L2 framing overhead).
   - `dp` = logical-router datapath, port = its LRP (or `cr-` redirect port)
     → router **egress**;
   - `dp` = logical-switch datapath, port = join LSP → router **ingress**
-    (peer LRP resolved via NB `options:router-port` when NB is configured,
-    else the `lrp-<lsp uuid>` neutron naming convention — verified live).
+    (resolved via the selected `v0.6.0` `--cms` adapter: NB
+    `options:router-port` when `--ovn.nb-endpoint` is set, then native
+    `options:peer` under `--cms=none` (default), or `lrp-<lsp uuid>` /
+    `options:peer` / `neutron:device_id` under `--cms=openstack`).
 - **Plain output flows (no clone)**: VM delivery. Counted as VM ingress —
   but only when the output ofport is the local tap of that VIF (matches
   `Interface.external_ids:iface-id == logical_port`). Plain outputs to
@@ -40,9 +42,12 @@ within ~0.2%; the residual is L2 framing overhead).
 ## OVSDB notes
 
 - `Port_Binding:peer` is gone in OVN 26.03; the peer lives in
-  `options:peer`, and neutron mirrors NB `Logical_Router_Port.networks`
-  into `neutron:cidrs` of the switch-side patch binding (SB-only LRP
-  address resolution).
+  `options:peer`. Under `--cms=none` (default), addresses come from native
+  `Port_Binding.mac` and `options:virtual-ip` (`Loader.NeedPortMAC` includes
+  `Port_Binding.mac` automatically when `--router-ports.enabled=true` or `--vm-ports.enabled=true`). Under
+  `--cms=openstack`, Neutron mirrors NB `Logical_Router_Port.networks` into
+  `neutron:cidrs` on the switch-side patch binding (checked first, falling
+  back to `Port_Binding.mac` / `options:virtual-ip`).
 - `Logical_Router_Port` has no `type` column, so the exporter does not read
   it at all (SB-only LRP data comes from the switch-side patch binding, see
   above). For SB queries, `Logical_Flow` is filtered server-side via RFC 7047

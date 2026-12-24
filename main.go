@@ -11,11 +11,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 
 	"github.com/janotherson/ovn-port-metrics-exporter/internal/collector"
 	"github.com/janotherson/ovn-port-metrics-exporter/internal/config"
+	"github.com/janotherson/ovn-port-metrics-exporter/internal/ovsdbclient"
 )
 
 // version is stamped at build time via -ldflags "-X main.version=...".
@@ -65,40 +68,67 @@ func versionRequested(args []string) bool {
 	return false
 }
 
-func buildMux(cfg *config.Config, exp *collector.Exporter, reg *prometheus.Registry, logger *log.Logger) *http.ServeMux {
+func newLogger(w io.Writer, level, format string) *slog.Logger {
+	if w == nil {
+		w = io.Discard
+	}
+	lvl := slog.LevelInfo
+	if strings.EqualFold(strings.TrimSpace(level), "debug") {
+		lvl = slog.LevelDebug
+	}
+	opts := &slog.HandlerOptions{Level: lvl}
+	var handler slog.Handler
+	if strings.EqualFold(strings.TrimSpace(format), "json") {
+		handler = slog.NewJSONHandler(w, opts)
+	} else {
+		handler = slog.NewTextHandler(w, opts)
+	}
+	return slog.New(handler)
+}
+
+func buildMux(cfg *config.Config, exp *collector.Exporter, logger *slog.Logger) *http.ServeMux {
+	if logger == nil {
+		logger = newLogger(io.Discard, "info", "text")
+	}
+	errLog := slog.NewLogLogger(logger.Handler(), slog.LevelError)
 	mux := http.NewServeMux()
-	// MaxRequestsInFlight=2 allows one scrape to queue while the other runs.
-	// Without it, a slow scrape (OVSDB dial+deadline up to ~70s per endpoint —
-	// the persistent client retries the whole call once, and the OF dumps take
-	// up to 30s each) blocks the next Prometheus scrape and returns
-	// 503, which Prometheus interprets as target DOWN.  The degradation spiral
-	// is guarded by WriteTimeout=360s.
-	//
-	// The request context is pushed to the collector before delegating to
-	// promhttp (which calls Collect without a context parameter): the
-	// scrape budget is derived from it. The pushed context is decoupled
-	// from the handler's lifetime (see scrapeCtxHolder): the handler's
-	// return does not cancel a scrape running under it, and an aborted
-	// client costs one bounded cycle instead of poisoning a concurrently
-	// queued scrape with a dead context. DropScrapeContext removes a push
-	// that was never picked up (a gather that failed before reaching
-	// Collect).
-	metricsHandler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{
-		ErrorLog:            logger,
-		MaxRequestsInFlight: 2,
-	})
+	// Bound concurrent HTTP metric requests; in-flight scrape sharing inside
+	// Exporter ensures overlapping requests share one backend collection cycle.
+	sem := make(chan struct{}, 4)
 	mux.Handle(cfg.MetricsPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != cfg.MetricsPath {
 			http.NotFound(w, r)
 			return
 		}
-		exp.PushScrapeContext(r.Context())
-		defer exp.DropScrapeContext(r.Context())
-		metricsHandler.ServeHTTP(w, r)
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			http.Error(w, "too many concurrent scrape requests", http.StatusServiceUnavailable)
+			return
+		}
+		reqReg := prometheus.NewRegistry()
+		if err := reqReg.Register(exp.CollectorFor(r.Context())); err != nil {
+			errLog.Printf("register collector: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		promhttp.HandlerFor(reqReg, promhttp.HandlerOpts{
+			ErrorLog: errLog,
+		}).ServeHTTP(w, r)
 	}))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if exp.Ready() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok\n"))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("not ready\n"))
 	})
 	if cfg.MetricsPath != "/" {
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -113,7 +143,8 @@ func buildMux(cfg *config.Config, exp *collector.Exporter, reg *prometheus.Regis
 }
 
 func main() {
-	logger := log.New(os.Stderr, "ore ", log.LstdFlags|log.LUTC)
+	bootLog := newLogger(os.Stderr, "info", "text")
+	slog.SetDefault(bootLog)
 
 	cfg, err := config.Parse(os.Args[1:])
 	if err != nil {
@@ -124,69 +155,72 @@ func main() {
 			fmt.Printf("ovn-port-metrics-exporter %s\n", resolvedVersion())
 			return
 		}
-		logger.Fatalf("config: %v", err)
+		bootLog.Error("config error", "err", err)
+		os.Exit(1)
 	}
 	if cfg.ShowVersion {
 		fmt.Printf("ovn-port-metrics-exporter %s\n", resolvedVersion())
 		return
 	}
 
-	exp := collector.New(cfg, logger)
-	reg := prometheus.NewRegistry()
-	if err := reg.Register(exp); err != nil {
-		logger.Fatalf("register collector: %v", err)
+	logger := newLogger(os.Stderr, cfg.LogLevel, cfg.LogFormat)
+	slog.SetDefault(logger)
+
+	if cfg.OvnSSLCA != "" || cfg.OvnSSLCert != "" || cfg.OvnSSLKey != "" {
+		if _, err := ovsdbclient.LoadTLSConfig(cfg.OvnSSLCA, cfg.OvnSSLCert, cfg.OvnSSLKey); err != nil {
+			logger.Error("invalid OVSDB TLS configuration", "err", err)
+			os.Exit(1)
+		}
 	}
 
-	mux := buildMux(cfg, exp, reg, logger)
+	exp := collector.New(cfg, logger)
+	mux := buildMux(cfg, exp, logger)
 
 	writeTimeout := 360 * time.Second
 	if cfg.ScrapeBudget > 0 {
 		writeTimeout = max(60*time.Second, 2*cfg.ScrapeBudget+30*time.Second)
 	}
 
-	logger.Printf("listening on %s%s (bridge=%s chassis=%q router-ports=%v vm-ports=%v)",
-		cfg.WebListen, cfg.MetricsPath, cfg.Bridge, cfg.Chassis,
-		cfg.RouterPortsEnabled, cfg.VMPortsEnabled)
+	errLog := slog.NewLogLogger(logger.Handler(), slog.LevelError)
+	logger.Info("listening",
+		"addr", cfg.WebListen,
+		"path", cfg.MetricsPath,
+		"bridge", cfg.Bridge,
+		"chassis", cfg.Chassis,
+		"cms", cfg.CMS,
+		"router_ports", cfg.RouterPortsEnabled,
+		"vm_ports", cfg.VMPortsEnabled,
+	)
 	srv := &http.Server{
 		Addr:              cfg.WebListen,
 		Handler:           mux,
-		ErrorLog:          logger,
+		ErrorLog:          errLog,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		// Worst-case collect cycle without a scrape budget: each OVSDB
-		// endpoint attempt costs up to ~70s (5s dial + 30s deadline, with
-		// the persistent client retrying the call once — ~35s per try),
-		// several endpoints are tried in sequence on failover, plus up to
-		// 5 sequential OF/sysfs calls at up to 30s each -> budget ~350s.
-		// With --scrape.budget the cycle is bounded by the budget itself;
-		// the raised ceiling only matters when the budget is disabled (0).
-		// A scrape that got the single in-flight slot must finish writing
-		// instead of being cut mid-Collect; Prometheus limits its own wait
-		// via scrape_timeout, so the raised ceiling costs nothing healthy.
-		WriteTimeout:   writeTimeout,
-		IdleTimeout:    120 * time.Second,
-		MaxHeaderBytes: 64 << 10,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
-	// Graceful shutdown: SIGTERM stops accepting connections and gives
-	// in-flight scrapes a 10s grace before exit. A scrape is normally much
-	// faster, but a slow one (see the WriteTimeout budget above) may be
-	// cut at exit - acceptable: Prometheus marks the scrape failed either
-	// way.
+
+	exp.Start()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
 	select {
 	case err := <-errCh:
+		exp.Close()
 		if err != nil && err != http.ErrServerClosed {
-			logger.Fatalf("http: %v", err)
+			logger.Error("http server error", "err", err)
+			os.Exit(1)
 		}
 	case <-ctx.Done():
-		logger.Printf("shutting down")
+		logger.Info("shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Printf("shutdown: %v", err)
+			logger.Error("http shutdown error", "err", err)
 		}
 		exp.Close()
 	}

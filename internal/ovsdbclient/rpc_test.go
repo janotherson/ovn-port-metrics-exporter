@@ -696,7 +696,7 @@ func TestClientCallContextCancels(t *testing.T) {
 	// ctx were not checked first.
 	canceled, cancel2 := context.WithCancel(context.Background())
 	cancel2()
-	_, err = NewClient("ssl:never-dialed:6641").SelectMultiContext(canceled, "OVN_Southbound", nil)
+	_, err = NewClient("udp:never-dialed:6641").SelectMultiContext(canceled, "OVN_Southbound", nil)
 	if err == nil || !strings.Contains(err.Error(), "scrape budget exceeded") {
 		t.Fatalf("pre-canceled ctx: got %v, want budget-exceeded error", err)
 	}
@@ -708,7 +708,7 @@ func TestClientCallContextCancels(t *testing.T) {
 func TestOneShotSelectMultiContextDeadline(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := SelectMultiContext(canceled, "ssl:never-dialed:6641", "OVN_Southbound", nil)
+	_, err := SelectMultiContext(canceled, "udp:never-dialed:6641", "OVN_Southbound", nil)
 	if err == nil || !strings.Contains(err.Error(), "scrape budget exceeded") {
 		t.Fatalf("pre-canceled ctx: got %v, want budget-exceeded error", err)
 	}

@@ -18,22 +18,27 @@ type Config struct {
 	WebListen   string
 	MetricsPath string
 	OvsRundir   string
-	OvnSB       string // OVSDB endpoint for OVN SB: unix:<path> or tcp:<host>:<port>
-	OvnNB       string // OVSDB endpoint for OVN NB: unix:<path> or tcp:<host>:<port>
+	OvnSB       string // OVSDB endpoint for OVN SB: unix:<path>, tcp:<host>:<port>, or ssl:<host>:<port>
+	OvnNB       string // OVSDB endpoint for OVN NB: unix:<path>, tcp:<host>:<port>, or ssl:<host>:<port>
+	OvnSSLCA    string // CA certificate PEM path for OVSDB ssl: endpoints (empty = system roots)
+	OvnSSLCert  string // client certificate PEM path for OVSDB ssl: mTLS endpoints
+	OvnSSLKey   string // client private key PEM path for OVSDB ssl: mTLS endpoints
 	Bridge      string
 	Chassis     string // override; empty = Open_vSwitch external_ids:system-id
+	CMS         string // CMS adapter profile: "none" (default) or "openstack"
 	LogLevel    string
+	LogFormat   string // structured log output format: "text" (default) or "json"
 
 	// Section toggles.
 	RouterPortsEnabled bool
 	VMPortsEnabled     bool
 
 	// TrafficChassisRollup gates the per-chassis network and router traffic
-	// rollup families (ovn_network_traffic_*, ovn_traffic_*{kind="router"}).
-	// The kind=vm chassis totals stay emitted in both modes.
+	// rollup families (ovn_network_traffic_*, ovn_router_traffic_*).
+	// ovn_chassis_vm_traffic_* stays emitted whenever VMPortsEnabled is true.
 	TrafficChassisRollup bool
 
-	// FIPEnabled gates the per-FIP families (ovn_fip_router_traffic_* and
+	// FIPEnabled gates the per-FIP families (ovn_fip_traffic_* and
 	// ovn_fip_info): per-FIP counters read from the router-pipeline
 	// OpenFlow tables (lr_in_unsnat / lr_out_undnat — auto-detected), i.e.
 	// the exact north-south traffic at the router termination point
@@ -63,8 +68,8 @@ type Config struct {
 	// pinned) tables are the unsnat/undnat stages — full bidirectional
 	// accounting: 13 (lr_in_unsnat) / 46 (lr_out_undnat) on 24.03, 13/49
 	// on 26.03 (empirically verified).
-	TableFIPDnat uint8 // FIP ingress matches (lr_in_unsnat): ip4.dst == FIP
-	TableFIPSnat uint8 // FIP egress matches (lr_out_undnat): ip4.src == internal
+	TableFIPDnat uint8 // FIP ingress matches (lr_in_unsnat): ip4.dst/ip6.dst == FIP
+	TableFIPSnat uint8 // FIP egress matches (lr_out_undnat): ip4.src/ip6.src == internal
 
 	// SB cache TTL (0 = load OVN SB on every scrape).
 	CacheSBTTL time.Duration
@@ -87,6 +92,12 @@ type Config struct {
 	// one does not pay for the wait. 0 disables the budget.
 	ScrapeBudget time.Duration
 
+	// ScrapeCoalesce caches a completed scrape response for this duration so
+	// multiple Prometheus instances scraping within the window share one
+	// collection cycle. 0 disables TTL coalescing (in-flight sharing is
+	// always active).
+	ScrapeCoalesce time.Duration
+
 	// ShowVersion prints the build version and exits cleanly.
 	ShowVersion bool
 }
@@ -104,15 +115,21 @@ func Parse(argv []string) (*Config, error) {
 		"OVS runtime directory (db.sock, <bridge>.mgmt)")
 	fs.StringVar(&c.OvnSB, "ovn.sb-endpoint", envOr("ORE_OVN_SB", ""),
 		"OVN SB DB endpoint(s), comma-separated list allowed for HA "+
-			"(unix:<path> or tcp:<host>:<port>); empty = auto-discover from "+
+			"(unix:<path>, tcp:<host>:<port>, or ssl:<host>:<port>); empty = auto-discover from "+
 			"OVS Open_vSwitch external_ids:ovn-remote. With multiple endpoints "+
 			"the initial choice is randomized per exporter (see "+
 			"--ovn.sb-endpoint-order) so a fleet spreads across the servers")
 	fs.StringVar(&c.OvnNB, "ovn.nb-endpoint", envOr("ORE_OVN_NB", ""),
 		"OVN NB DB endpoint(s), comma-separated list allowed for HA "+
-			"(unix:<path> or tcp:<host>:<port>); empty = disabled, "+
-			"SB-only resolution via neutron naming convention is used; "+
+			"(unix:<path>, tcp:<host>:<port>, or ssl:<host>:<port>); empty = disabled, "+
+			"SB-only resolution via the active --cms adapter is used; "+
 			"note: setting NB endpoints disables --cache.sb-monitor and uses periodic select queries (--cache.sb-ttl)")
+	fs.StringVar(&c.OvnSSLCA, "ovn.ssl-ca", envOr("ORE_OVN_SSL_CA", ""),
+		"path to CA certificate PEM file used to verify OVSDB ssl: endpoints (empty = system roots)")
+	fs.StringVar(&c.OvnSSLCert, "ovn.ssl-cert", envOr("ORE_OVN_SSL_CERT", ""),
+		"path to client certificate PEM file for OVSDB ssl: mTLS endpoints (must be set with --ovn.ssl-key)")
+	fs.StringVar(&c.OvnSSLKey, "ovn.ssl-key", envOr("ORE_OVN_SSL_KEY", ""),
+		"path to client private key PEM file for OVSDB ssl: mTLS endpoints (must be set with --ovn.ssl-cert)")
 	fs.StringVar(&c.SBEndpointOrder, "ovn.sb-endpoint-order",
 		envOr("ORE_OVN_SB_ENDPOINT_ORDER", "random"),
 		"candidate order for multi-endpoint OVN SB/NB HA lists: \"random\" "+
@@ -126,9 +143,13 @@ func Parse(argv []string) (*Config, error) {
 		"integration bridge name")
 	fs.StringVar(&c.Chassis, "chassis", envOr("ORE_CHASSIS", ""),
 		"chassis label override; empty = OVS system-id")
+	fs.StringVar(&c.CMS, "cms", envOr("ORE_CMS", "none"),
+		"CMS metadata adapter profile: \"none\" (default, native OVN only) or \"openstack\" (Neutron/Nova/Octavia)")
 	fs.StringVar(&c.LogLevel, "log.level", envOr("ORE_LOG_LEVEL", "info"),
-		"log level (debug enables per-scrape verbose logging; info is the "+
+		"structured log level (debug enables per-scrape verbose logging; info is the "+
 			"only other level - warn/error conditions are always logged)")
+	fs.StringVar(&c.LogFormat, "log.format", envOr("ORE_LOG_FORMAT", "text"),
+		"structured log output format: \"text\" (default) or \"json\"")
 
 	fs.BoolVar(&c.RouterPortsEnabled, "router-ports.enabled",
 		envBool("ORE_ROUTER_PORTS_ENABLED", true),
@@ -139,10 +160,10 @@ func Parse(argv []string) (*Config, error) {
 	fs.BoolVar(&c.FIPEnabled, "traffic.fip",
 		envBool("ORE_TRAFFIC_FIP", false),
 		"emit exact per-FIP counters from the router pipeline "+
-			"(ovn_fip_router_traffic_{packets,bytes}_total"+
-			"{chassis,project,router,fip,direction}): OpenFlow flows in the "+
+			"(ovn_fip_traffic_{packets,bytes}_total"+
+			"{chassis,router,fip,direction[,project_id]}): OpenFlow flows in the "+
 			"lr_in_unsnat / lr_out_undnat tables (auto-detected) match the FIP "+
-			"(ingress, ip4.dst) and the internal IP (egress, ip4.src) directly, so "+
+			"(ingress, ip4.dst/ip6.dst) and the internal IP (egress, ip4.src/ip6.src) directly, so "+
 			"the value is the "+
 			"true north-south traffic at the router termination point regardless of "+
 			"binding (including the keepalived case). Works on any node — gateway "+
@@ -153,17 +174,16 @@ func Parse(argv []string) (*Config, error) {
 			"is realized; the table numbers default to auto-detection from the "+
 			"switch's live flows (correct on every OVN version, mixed upgrades "+
 			"included) and can be pinned with --of.table.fip-dnat / "+
-			"--of.table.fip-snat. Labels project/port_name/entry_kind are "+
-			"EMPTY on non-OpenStack OVN landscapes")
+			"--of.table.fip-snat. OpenStack labels (project_id/port_name/entry_kind/device_id) "+
+			"are emitted only with --cms=openstack (omitted under --cms=none)")
 	fs.BoolVar(&c.TrafficChassisRollup, "traffic.chassis-rollup",
-		envBool("ORE_TRAFFIC_CHASSIS_ROLLUP", true),
+		envBool("ORE_TRAFFIC_CHASSIS_ROLLUP", false),
 		"emit the per-chassis network and router traffic rollup families "+
-			"(ovn_network_traffic_* of both kinds, and ovn_traffic_*{kind=\"router\"}); "+
-			"with the gate off only the ovn_traffic_*{kind=\"vm\"} chassis totals stay "+
-			"(and only when --vm-ports.enabled=true). Every chassis reports a series "+
+			"(ovn_network_traffic_* of both kinds, and ovn_router_traffic_*); "+
+			"with the gate off only ovn_chassis_vm_traffic_* stays "+
+			"(when --vm-ports.enabled=true). Every chassis reports a series "+
 			"for every network/router it observes, so on a large fleet these families "+
-			"dominate ingestion; disable when the fleet-level panels read the same "+
-			"aggregation from recording rules")
+			"dominate ingestion; opt in when not using recording rules")
 	fs.BoolVar(&c.OfPortStatsEnabled, "of.port-stats.enabled",
 		envBool("ORE_OF_PORT_STATS_ENABLED", true),
 		"collect per-interface OpenFlow port statistics (OFPST_PORT: "+
@@ -191,7 +211,7 @@ func Parse(argv []string) (*Config, error) {
 		"OpenFlow table number for OFTABLE_LOG_TO_PHY (must differ from "+
 			"--of.table.phy-to-log and explicit --of.table.fip-* overrides; "+
 			"with --traffic.fip on, auto-detection rejects a FIP pair colliding "+
-			"with 65/0 and keeps the fip-router section degraded)")
+			"with 65/0 and keeps the fip section degraded)")
 	fs.IntVar(&phyToLog, "of.table.phy-to-log",
 		envInt("ORE_OF_TABLE_PHY_TO_LOG", 0),
 		"OpenFlow table number for OFTABLE_PHY_TO_LOG")
@@ -223,6 +243,9 @@ func Parse(argv []string) (*Config, error) {
 	scrapeBudget := fs.Duration("scrape.budget",
 		envDuration("ORE_SCRAPE_BUDGET", 45*time.Second),
 		"wall-time budget for one scrape cycle: phases that outlive it record their error and the scrape emits partial results; starts when the scrape starts (after queueing), not when the HTTP request arrived; 0 disables the budget")
+	scrapeCoalesce := fs.Duration("scrape.coalesce",
+		envDuration("ORE_SCRAPE_COALESCE", 0),
+		"TTL for reusing a completed scrape result across concurrent or rapid scrapes (e.g. 5s); 0 disables TTL coalescing (in-flight sharing is always active)")
 	fs.BoolVar(&c.ShowVersion, "version", false, "print exporter version and exit")
 
 	if err := fs.Parse(argv); err != nil {
@@ -238,6 +261,7 @@ func Parse(argv []string) (*Config, error) {
 	c.CacheSBMonitor = *sbMonitor
 	c.CacheSBSelectFallback = *sbSelectFallback
 	c.ScrapeBudget = *scrapeBudget
+	c.ScrapeCoalesce = *scrapeCoalesce
 	// Negative values would silently disable the features (consumers gate
 	// on > 0) — indistinguishable from a typo. 0 stays the documented
 	// "disabled" value.
@@ -246,6 +270,12 @@ func Parse(argv []string) (*Config, error) {
 	}
 	if *scrapeBudget < 0 {
 		return nil, fmt.Errorf("invalid --scrape.budget: %s (0 disables the budget)", *scrapeBudget)
+	}
+	if *scrapeCoalesce < 0 {
+		return nil, fmt.Errorf("invalid --scrape.coalesce: %s (0 disables TTL coalescing)", *scrapeCoalesce)
+	}
+	if (c.OvnSSLCert == "") != (c.OvnSSLKey == "") {
+		return nil, fmt.Errorf("--ovn.ssl-cert and --ovn.ssl-key must be set together")
 	}
 	if logToPhy < 0 || logToPhy > 254 {
 		return nil, fmt.Errorf("invalid --of.table.log-to-phy: %d", logToPhy)
@@ -293,14 +323,28 @@ func Parse(argv []string) (*Config, error) {
 		strings.IndexFunc(c.MetricsPath, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return nil, fmt.Errorf("invalid --web.metrics-path %q: must start with / and not contain //, {}, whitespace, or control characters", c.MetricsPath)
 	}
-	if c.MetricsPath == "/healthz" {
+	switch c.MetricsPath {
+	case "/healthz":
 		return nil, fmt.Errorf("invalid --web.metrics-path %q: /healthz is reserved for the health check endpoint", c.MetricsPath)
+	case "/readyz":
+		return nil, fmt.Errorf("invalid --web.metrics-path %q: /readyz is reserved for the readiness check endpoint", c.MetricsPath)
+	}
+	switch c.CMS {
+	case "none", "openstack":
+	default:
+		return nil, fmt.Errorf("invalid --cms %q: must be \"none\" or \"openstack\"", c.CMS)
 	}
 	c.LogLevel = strings.ToLower(strings.TrimSpace(c.LogLevel))
 	switch c.LogLevel {
 	case "info", "debug":
 	default:
 		return nil, fmt.Errorf("invalid --log.level %q: must be \"info\" or \"debug\"", c.LogLevel)
+	}
+	c.LogFormat = strings.ToLower(strings.TrimSpace(c.LogFormat))
+	switch c.LogFormat {
+	case "text", "json":
+	default:
+		return nil, fmt.Errorf("invalid --log.format %q: must be \"text\" or \"json\"", c.LogFormat)
 	}
 	switch c.SBEndpointOrder {
 	case "random", "advertised":

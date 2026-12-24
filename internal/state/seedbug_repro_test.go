@@ -178,7 +178,7 @@ func (f *fakeV1) handle(conn net.Conn) {
 // TestReproV1MonitorRowUpdateShape pins the defect behind the live empty-SB
 // symptom on a compute node/a gateway node (an earlier lab build): real ovsdb-server delivers
 // monitor rows as RFC 7047 v1 <row-update> objects ({"new": <row>}), the
-// replica stores them verbatim, and buildSBState then finds no columns —
+// replica stores them verbatim, and buildSBStateWithCMS then finds no columns —
 // yielding a healthy, seeded replica that serves an EMPTY SB state forever,
 // poisoning the TTL cache via the monitor fast path.
 func TestReproV1MonitorRowUpdateShape(t *testing.T) {

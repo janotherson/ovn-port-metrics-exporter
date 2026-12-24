@@ -21,7 +21,7 @@
   "graphTooltip": 1,
   "links": [
     {
-      "asDropdown": false,
+      "asDropdown": true,
       "icon": "external link",
       "includeVars": true,
       "keepTime": true,
@@ -140,7 +140,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, sum by (fip) (8 * rate(ovn_fip_router_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",direction=\"egress\"}[$__rate_interval])))",
+          "expr": "topk(10, sum by (fip) (8 * rate(ovn_fip_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",direction=\"egress\"}[$__rate_interval])))",
           "format": "time_series",
           "instant": false,
           "legendFormat": "{{fip}} tx",
@@ -151,7 +151,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "-topk(10, sum by (fip) (8 * rate(ovn_fip_router_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",direction=\"ingress\"}[$__rate_interval])))",
+          "expr": "-topk(10, sum by (fip) (8 * rate(ovn_fip_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",direction=\"ingress\"}[$__rate_interval])))",
           "format": "time_series",
           "instant": false,
           "legendFormat": "{{fip}} rx",
@@ -253,7 +253,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, sum by (fip) (rate(ovn_fip_router_traffic_packets_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",direction=\"egress\"}[$__rate_interval])))",
+          "expr": "topk(10, sum by (fip) (rate(ovn_fip_traffic_packets_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",direction=\"egress\"}[$__rate_interval])))",
           "format": "time_series",
           "instant": false,
           "legendFormat": "{{fip}} tx",
@@ -264,7 +264,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "-topk(10, sum by (fip) (rate(ovn_fip_router_traffic_packets_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",direction=\"ingress\"}[$__rate_interval])))",
+          "expr": "-topk(10, sum by (fip) (rate(ovn_fip_traffic_packets_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",direction=\"ingress\"}[$__rate_interval])))",
           "format": "time_series",
           "instant": false,
           "legendFormat": "{{fip}} rx",
@@ -366,7 +366,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (fip) (8 * rate(ovn_fip_router_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",fip=~\"$fip\",direction=\"egress\"}[$__rate_interval]))",
+          "expr": "sum by (fip) (8 * rate(ovn_fip_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",fip=~\"$fip\",direction=\"egress\"}[$__rate_interval]))",
           "format": "time_series",
           "instant": false,
           "legendFormat": "{{fip}} tx",
@@ -377,7 +377,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "-sum by (fip) (8 * rate(ovn_fip_router_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",fip=~\"$fip\",direction=\"ingress\"}[$__rate_interval]))",
+          "expr": "-sum by (fip) (8 * rate(ovn_fip_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",fip=~\"$fip\",direction=\"ingress\"}[$__rate_interval]))",
           "format": "time_series",
           "instant": false,
           "legendFormat": "{{fip}} rx",
@@ -479,7 +479,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(20, sum by (chassis, direction) (8 * rate(ovn_fip_router_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",fip=~\"$fip\"}[$__rate_interval])))",
+          "expr": "topk(20, sum by (chassis, direction) (8 * rate(ovn_fip_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\",fip=~\"$fip\"}[$__rate_interval])))",
           "format": "time_series",
           "instant": false,
           "legendFormat": "{{chassis}} {{direction}}",
@@ -507,7 +507,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "FIP entry-point inventory (union across chassis; each chassis reports only its own bound ports). entry_kind: vm = tenant VIF / keepalived VIP, lb = octavia VIP. port_name and project may be empty on non-OpenStack landscapes. Requires --traffic.fip.",
+      "description": "FIP entry-point inventory (union across chassis; each chassis reports only its own bound ports). Under --cms=openstack, includes project_id, port_name, entry_kind (vm = tenant VIF / keepalived VIP, lb = octavia VIP), and device_id (omitted under --cms=none). Requires --traffic.fip.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -586,7 +586,7 @@
               "logical_ip": 2,
               "port_name": 3,
               "entry_kind": 4,
-              "project": 5,
+              "project_id": 5,
               "chassis": 6,
               "port": 7
             },
@@ -601,7 +601,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Health of the fip-router section per exporter: up flag and number of series emitted per scrape. Empty panels mean the FIP mode (--traffic.fip) is not enabled on the selected exporters yet.",
+      "description": "Health of the fip section per exporter: up flag and number of series emitted per scrape. Empty panels mean the FIP mode (--traffic.fip) is not enabled on the selected exporters yet.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -703,7 +703,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "ovn_port_metrics_up{kind=\"fip-router\",environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}",
+          "expr": "ovn_port_metrics_up{section=\"fip\",environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}",
           "format": "time_series",
           "instant": false,
           "legendFormat": "{{chassis}} up",
@@ -715,7 +715,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "ovn_port_metrics_series_emitted{kind=\"fip-router\",environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}",
+          "expr": "ovn_port_metrics_series_emitted{section=\"fip\",environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}",
           "format": "time_series",
           "instant": false,
           "legendFormat": "{{chassis}} series",
@@ -844,14 +844,14 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(ovn_fip_router_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}, router)",
+        "definition": "label_values(ovn_fip_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}, router)",
         "hide": 0,
         "includeAll": true,
         "label": "Router",
         "multi": true,
         "name": "router",
         "options": [],
-        "query": "label_values(ovn_fip_router_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}, router)",
+        "query": "label_values(ovn_fip_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}, router)",
         "refresh": 1,
         "regex": "",
         "regexApplyTo": "value",
@@ -870,14 +870,14 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(ovn_fip_router_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\"}, fip)",
+        "definition": "label_values(ovn_fip_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\"}, fip)",
         "hide": 0,
         "includeAll": true,
         "label": "FIP",
         "multi": true,
         "name": "fip",
         "options": [],
-        "query": "label_values(ovn_fip_router_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\"}, fip)",
+        "query": "label_values(ovn_fip_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",router=~\"$router\"}, fip)",
         "refresh": 1,
         "regex": "",
         "regexApplyTo": "value",

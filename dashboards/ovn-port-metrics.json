@@ -39,7 +39,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Only failing (chassis, kind) pairs are listed; an empty table means every exporter section is up. Details: chassis and section; staleness is available via ovn_port_metrics_last_scrape_timestamp_seconds.",
+      "description": "Only failing (chassis, section) pairs are listed; an empty table means every exporter section is up. Details: chassis and section; staleness is available via ovn_port_metrics_last_scrape_timestamp_seconds.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -109,9 +109,7 @@
               "instance": true,
               "job": true
             },
-            "renameByName": {
-              "kind": "section"
-            }
+            "renameByName": {}
           }
         }
       ],
@@ -244,7 +242,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "100 * sum(rate(ovn_port_metrics_cache_hits_total{environment=~\"$environment\", bundle=~\"$bundle\", chassis=~\"$chassis\"}[15m])) / clamp_min(sum(rate(ovn_port_metrics_cache_hits_total{environment=~\"$environment\", bundle=~\"$bundle\", chassis=~\"$chassis\"}[15m])) + sum(rate(ovn_port_metrics_cache_misses_total{environment=~\"$environment\", bundle=~\"$bundle\", chassis=~\"$chassis\"}[15m])), 0.001)",
+          "expr": "100 * sum(rate(ovn_port_metrics_sb_cache_hits_total{environment=~\"$environment\", bundle=~\"$bundle\", chassis=~\"$chassis\"}[15m])) / clamp_min(sum(rate(ovn_port_metrics_sb_cache_hits_total{environment=~\"$environment\", bundle=~\"$bundle\", chassis=~\"$chassis\"}[15m])) + sum(rate(ovn_port_metrics_sb_cache_misses_total{environment=~\"$environment\", bundle=~\"$bundle\", chassis=~\"$chassis\"}[15m])), 0.001)",
           "format": "time_series",
           "refId": "A",
           "instant": true,
@@ -259,7 +257,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Number of chassis traffic sections currently reporting up=0 (kind in router/vm/fip-router: data source lost, OF session down, or budget-gated phase; supplementary interface/internal/netdev failures increment ovn_port_metrics_scrape_errors_total without setting up=0).",
+      "description": "Number of chassis traffic sections currently reporting up=0 (section in router/vm/fip: data source lost, OF session down, or budget-gated phase; supplementary bridge_port/internal/netdev failures increment ovn_port_metrics_scrape_errors_total without setting up=0).",
       "fieldConfig": {
         "defaults": {
           "thresholds": {
@@ -372,7 +370,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(sum(rate(ovn_interface_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\", port!=\"\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_interface_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\", port!=\"\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_ovs_interface_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_ovs_interface_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_netdev_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_netdev_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0))",
+          "expr": "(sum(rate(ovn_bridge_port_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\", port!=\"\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_bridge_port_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\", port!=\"\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_ovs_interface_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_ovs_interface_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_netdev_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0)) + (sum(rate(ovn_netdev_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\", bundle=~\"$bundle\"}[$__rate_interval])) or vector(0))",
           "format": "time_series",
           "legendFormat": "drops/s",
           "refId": "A",
@@ -388,7 +386,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Forwarded traffic per (environment, bundle, kind): split into router vs vm bars so north-south traffic is not double-counted across legs, taking the max-direction rate per chassis summed across chassis. Requires ovn_traffic_bytes_total and --traffic.chassis-rollup (default on).",
+      "description": "Forwarded traffic per (environment, bundle, kind): split into router vs vm bars so north-south traffic is not double-counted across legs, taking the max-direction rate per chassis summed across chassis. Router bar uses ovn_router_traffic_bytes_total (requires --traffic.chassis-rollup, default false / opt-in); VM bar uses ovn_chassis_vm_traffic_bytes_total (requires --vm-ports.enabled, default false).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -448,7 +446,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "8 * sum by (environment, bundle, kind) (max by (environment, bundle, chassis, kind) (sum by (environment, bundle, chassis, kind, direction) (rate(ovn_traffic_bytes_total{kind=~\"router|vm\",chassis=~\"$chassis\",environment=~\"$environment\",bundle=~\"$bundle\"}[$__rate_interval]))))",
+          "expr": "8 * sum by (environment, bundle, kind) (max by (environment, bundle, chassis, kind) (label_replace(sum by (environment, bundle, chassis, direction) (rate(ovn_router_traffic_bytes_total{chassis=~\"$chassis\",environment=~\"$environment\",bundle=~\"$bundle\"}[$__rate_interval])), \"kind\", \"router\", \"\", \"\") or label_replace(sum by (environment, bundle, chassis, direction) (rate(ovn_chassis_vm_traffic_bytes_total{chassis=~\"$chassis\",environment=~\"$environment\",bundle=~\"$bundle\"}[$__rate_interval])), \"kind\", \"vm\", \"\", \"\")))",
           "format": "time_series",
           "instant": true,
           "legendFormat": "{{environment}} {{bundle}} {{kind}}",
@@ -464,7 +462,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Top-10 logical routers by total routed traffic, read from the rollup family ovn_traffic_bytes_total (no per-port scan). Requires --traffic.chassis-rollup (default on); exporters with the gate off contribute nothing to this panel.",
+      "description": "Top-10 logical routers by total routed traffic, read from the rollup family ovn_router_traffic_bytes_total (no per-port scan). Requires --traffic.chassis-rollup (default false, opt-in); exporters with the gate off contribute nothing to this panel.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -543,7 +541,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, 8 * max by (environment, bundle, router) (sum by (environment, bundle, router, direction) (rate(ovn_traffic_bytes_total{kind=\"router\",chassis=~\"$chassis\",environment=~\"$environment\",bundle=~\"$bundle\"}[$__rate_interval]))))",
+          "expr": "topk(10, 8 * max by (environment, bundle, router) (sum by (environment, bundle, router, direction) (rate(ovn_router_traffic_bytes_total{chassis=~\"$chassis\",environment=~\"$environment\",bundle=~\"$bundle\"}[$__rate_interval]))))",
           "format": "time_series",
           "instant": false,
           "legendFormat": "{{router}}",
@@ -558,7 +556,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Top-10 VM ports by total traffic. Requires --vm-ports.enabled (default false). Legend shows the neutron port id; resolve ip/owner in the VM ports section (the ovn_port_info join was dropped here: it doubled the panel cost).",
+      "description": "Top-10 VM ports by total traffic. Requires --vm-ports.enabled (default false). Legend shows the neutron port id; resolve ip/owner in the VM ports section (the ovn_vm_port_info join was dropped here: it doubled the panel cost).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -651,7 +649,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Top-5 chassis by dominant forwarded traffic leg (max over kind and direction across router and VM rollups, avoiding router+vm double counting). Fleet balance check: a chassis standing out means skewed scheduling or a hot tenant. Requires --traffic.chassis-rollup (default on).",
+      "description": "Top-5 chassis by dominant forwarded traffic leg (max over kind and direction across ovn_router_traffic_bytes_total and ovn_chassis_vm_traffic_bytes_total, avoiding router+vm double counting). Fleet balance check: a chassis standing out means skewed scheduling or a hot tenant. Router leg requires --traffic.chassis-rollup (default false, opt-in); VM leg requires --vm-ports.enabled (default false).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -730,7 +728,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(5, 8 * max by (chassis) (sum by (chassis, kind, direction) (rate(ovn_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\",kind=~\"router|vm\"}[$__rate_interval]))))",
+          "expr": "topk(5, 8 * max by (chassis) (label_replace(sum by (chassis, direction) (rate(ovn_router_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}[$__rate_interval])), \"kind\", \"router\", \"\", \"\") or label_replace(sum by (chassis, direction) (rate(ovn_chassis_vm_traffic_bytes_total{environment=~\"$environment\",bundle=~\"$bundle\",chassis=~\"$chassis\"}[$__rate_interval])), \"kind\", \"vm\", \"\", \"\")))",
           "format": "time_series",
           "legendFormat": "{{chassis}}",
           "refId": "A"
@@ -1150,7 +1148,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "topk(15, 8 * (sum by (environment, bundle, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"egress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_port_info{environment=~\"$environment\", kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
+              "expr": "topk(15, 8 * (sum by (environment, bundle, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"egress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_router_port_info{environment=~\"$environment\", router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
               "format": "time_series",
               "legendFormat": "port:{{port}} ip:{{addresses}} tx",
               "refId": "A"
@@ -1160,7 +1158,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "-topk(15, 8 * (sum by (environment, bundle, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"ingress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_port_info{environment=~\"$environment\", kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
+              "expr": "-topk(15, 8 * (sum by (environment, bundle, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"ingress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_router_port_info{environment=~\"$environment\", router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
               "format": "time_series",
               "legendFormat": "port:{{port}} ip:{{addresses}} rx",
               "refId": "B"
@@ -1262,7 +1260,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "topk(15, sum by (environment, bundle, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"egress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_port_info{environment=~\"$environment\", kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
+              "expr": "topk(15, sum by (environment, bundle, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"egress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_router_port_info{environment=~\"$environment\", router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
               "format": "time_series",
               "legendFormat": "port:{{port}} ip:{{addresses}} tx",
               "refId": "A"
@@ -1272,7 +1270,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "-topk(15, sum by (environment, bundle, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"ingress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_port_info{environment=~\"$environment\", kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
+              "expr": "-topk(15, sum by (environment, bundle, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"ingress\",kind=\"router\",router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(environment, bundle, port) group_left(addresses) topk by (environment, bundle, port) (1, max by (environment, bundle, port, addresses) (ovn_router_port_info{environment=~\"$environment\", router=~\"$router\",chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
               "format": "time_series",
               "legendFormat": "port:{{port}} ip:{{addresses}} rx",
               "refId": "B"
@@ -1286,7 +1284,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "Port inventory of this router from ovn_port_info (ext_gw marks the external gateway port; addresses are the LRP IP networks from SB neutron:cidrs).",
+          "description": "Port inventory of this router from ovn_router_port_info (ext_gw marks the external gateway port under --cms=openstack; addresses are the LRP IP networks).",
           "fieldConfig": {
             "defaults": {
               "custom": {
@@ -1332,7 +1330,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "max by (router, port, network, addresses, ext_gw) (ovn_port_info{environment=~\"$environment\", kind=\"router\",router=~\"$router\",bundle=~\"$bundle\"})",
+              "expr": "max by (router, port, network, addresses, ext_gw) (ovn_router_port_info{environment=~\"$environment\", router=~\"$router\",bundle=~\"$bundle\"})",
               "format": "table",
               "instant": true,
               "range": false,
@@ -1353,12 +1351,8 @@
                   "Value": true,
                   "__name__": true,
                   "chassis": true,
-                  "device_id": true,
-                  "fip": true,
                   "instance": true,
-                  "job": true,
-                  "kind": true,
-                  "project_id": true
+                  "job": true
                 },
                 "indexByName": {
                   "addresses": 3,
@@ -1396,7 +1390,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "Traffic per VM port, tx up / rx down (from the port). Requires --vm-ports.enabled (default false). port = neutron port id (SB Port_Binding logical_port); ip = port IP from neutron:cidrs; owner = neutron:device_id \u2014 UUID of the port owner (VM instance for compute:nova ports, empty for ownerless/infra ports). Map owner -> instance via nova or `openstack port show <port>`.",
+          "description": "Traffic per VM port, tx up / rx down (from the port). Requires --vm-ports.enabled (default false). port = SB Port_Binding logical_port; ip = port IP (Port_Binding.mac under --cms=none, or neutron:cidrs under --cms=openstack); owner = neutron:device_id (emitted only with --cms=openstack).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1482,7 +1476,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "topk(15, 8 * (sum by (chassis, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"egress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_port_info{environment=~\"$environment\", kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
+              "expr": "topk(15, 8 * (sum by (chassis, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"egress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_vm_port_info{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
               "format": "time_series",
               "legendFormat": "chassis:{{chassis}} port:{{port}} ip:{{addresses}} owner:{{device_id}} tx",
               "refId": "A"
@@ -1492,7 +1486,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "-topk(15, 8 * (sum by (chassis, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"ingress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_port_info{environment=~\"$environment\", kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
+              "expr": "-topk(15, 8 * (sum by (chassis, port) (rate(ovn_port_traffic_bytes_total{environment=~\"$environment\", direction=\"ingress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_vm_port_info{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"}))))",
               "format": "time_series",
               "legendFormat": "chassis:{{chassis}} port:{{port}} ip:{{addresses}} owner:{{device_id}} rx",
               "refId": "B"
@@ -1506,7 +1500,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "Traffic per VM port, tx up / rx down (from the port). Requires --vm-ports.enabled (default false). port = neutron port id (SB Port_Binding logical_port); ip = port IP from neutron:cidrs; owner = neutron:device_id \u2014 UUID of the port owner (VM instance for compute:nova ports, empty for ownerless/infra ports). Map owner -> instance via nova or `openstack port show <port>`.",
+          "description": "Traffic per VM port, tx up / rx down (from the port). Requires --vm-ports.enabled (default false). port = SB Port_Binding logical_port; ip = port IP (Port_Binding.mac under --cms=none, or neutron:cidrs under --cms=openstack); owner = neutron:device_id (emitted only with --cms=openstack).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1592,7 +1586,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "topk(15, sum by (chassis, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"egress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_port_info{environment=~\"$environment\", kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
+              "expr": "topk(15, sum by (chassis, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"egress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_vm_port_info{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
               "format": "time_series",
               "legendFormat": "chassis:{{chassis}} port:{{port}} ip:{{addresses}} owner:{{device_id}} tx",
               "refId": "A"
@@ -1602,7 +1596,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "-topk(15, sum by (chassis, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"ingress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_port_info{environment=~\"$environment\", kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
+              "expr": "-topk(15, sum by (chassis, port) (rate(ovn_port_traffic_packets_total{environment=~\"$environment\", direction=\"ingress\",kind=\"vm\",chassis=~\"$chassis\",bundle=~\"$bundle\"}[$__rate_interval])) * on(chassis, port) group_left(addresses, device_id) topk by (chassis, port) (1, max by (chassis, port, addresses, device_id) (ovn_vm_port_info{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"})))",
               "format": "time_series",
               "legendFormat": "chassis:{{chassis}} port:{{port}} ip:{{addresses}} owner:{{device_id}} rx",
               "refId": "B"
@@ -1701,7 +1695,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "topk(20, sum by (interface) (rate(ovn_interface_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "expr": "topk(20, sum by (interface) (rate(ovn_bridge_port_receive_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
               "format": "time_series",
               "legendFormat": "{{interface}} rx drop",
               "refId": "A"
@@ -1711,7 +1705,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "topk(20, sum by (interface) (rate(ovn_interface_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "expr": "topk(20, sum by (interface) (rate(ovn_bridge_port_transmit_dropped_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
               "format": "time_series",
               "legendFormat": "{{interface}} tx drop",
               "refId": "B"
@@ -1721,7 +1715,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "topk(20, sum by (interface) (rate(ovn_interface_receive_errors_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "expr": "topk(20, sum by (interface) (rate(ovn_bridge_port_receive_errors_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
               "format": "time_series",
               "legendFormat": "{{interface}} rx err",
               "refId": "C"
@@ -1731,7 +1725,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "topk(20, sum by (interface) (rate(ovn_interface_transmit_errors_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
+              "expr": "topk(20, sum by (interface) (rate(ovn_bridge_port_transmit_errors_total{environment=~\"$environment\", chassis=~\"$chassis\",interface=~\"tap.*\", bundle=~\"$bundle\"}[$__rate_interval])))",
               "format": "time_series",
               "legendFormat": "{{interface}} tx err",
               "refId": "D"
@@ -2528,7 +2522,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "Top-15 networks by dominant forwarded traffic leg (max over router vs VM per direction, so router and VM legs of the same flow are not double-counted). Requires --traffic.chassis-rollup (default on); membership churns between range steps.",
+          "description": "Top-15 networks by dominant forwarded traffic leg (max over router vs VM per direction, so router and VM legs of the same flow are not double-counted). Requires --traffic.chassis-rollup (default false, opt-in); membership churns between range steps.",
           "fieldConfig": {
             "defaults": {
               "custom": {
@@ -3123,7 +3117,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "How many series the exporter produced per scrape by section kind (router/vm/fip-router/interface/internal/table). The cardinality guard: watch for growth after tenant spikes or config changes (vm ports enabled, FIP enabled, new networks).",
+          "description": "How many series the exporter produced per scrape by section (router/vm/fip/bridge_port/internal/table). The cardinality guard: watch for growth after tenant spikes or config changes (vm ports enabled, FIP enabled, new networks).",
           "fieldConfig": {
             "defaults": {
               "custom": {
@@ -3171,11 +3165,11 @@
               "expr": "ovn_port_metrics_series_emitted{environment=~\"$environment\", chassis=~\"$chassis\",bundle=~\"$bundle\"}",
               "format": "time_series",
               "instant": false,
-              "legendFormat": "{{chassis}} {{kind}}",
+              "legendFormat": "{{chassis}} {{section}}",
               "refId": "A"
             }
           ],
-          "title": "Series emitted by kind",
+          "title": "Series emitted by section",
           "type": "timeseries"
         },
         {
@@ -3247,7 +3241,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Top-10 logical networks by dominant forwarded traffic leg (max over kind and direction per network, matching the Network rollups panel without router+vm or ingress+egress double counting). Requires --traffic.chassis-rollup (default on). Range topk re-evaluates at each step; switch this panel to bargauge or use the recording-rules dashboard for stable instant ranking.",
+      "description": "Top-10 logical networks by dominant forwarded traffic leg (max over kind and direction per network, matching the Network rollups panel without router+vm or ingress+egress double counting). Requires --traffic.chassis-rollup (default false, opt-in). Range topk re-evaluates at each step; switch this panel to bargauge or use the recording-rules dashboard for stable instant ranking.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -3456,21 +3450,21 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(ovn_port_info{kind=\"router\",environment=~\"$environment\",bundle=~\"$bundle\"}, router)",
+        "definition": "label_values(ovn_router_port_info{environment=~\"$environment\",bundle=~\"$bundle\"}, router)",
         "hide": 0,
         "includeAll": true,
         "label": "Router",
         "multi": true,
         "name": "router",
         "options": [],
-        "query": "label_values(ovn_port_info{kind=\"router\",environment=~\"$environment\",bundle=~\"$bundle\"}, router)",
+        "query": "label_values(ovn_router_port_info{environment=~\"$environment\",bundle=~\"$bundle\"}, router)",
         "refresh": 1,
         "regex": "",
         "regexApplyTo": "value",
         "skipUrlSync": false,
         "sort": 1,
         "type": "query",
-        "description": "Logical routers present in ovn_port_info{kind=\"router\"} for the selected environment and bundle."
+        "description": "Logical routers present in ovn_router_port_info for the selected environment and bundle."
       }
     ]
   },
@@ -3498,7 +3492,7 @@
   "version": 1,
   "links": [
     {
-      "asDropdown": false,
+      "asDropdown": true,
       "icon": "external link",
       "includeVars": true,
       "keepTime": true,

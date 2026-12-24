@@ -4,7 +4,7 @@ package collector
 
 import (
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"testing"
 
@@ -34,26 +34,28 @@ func descValue(t *testing.T, m prometheus.Metric) float64 {
 }
 
 func TestEmitPortStats(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int"}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack", Bridge: "br-int"}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	st := &state.State{
+		ChassisID: "test-ch",
+		IfNameByOfPort: map[int64]string{
+			2:   "tap00000000-01",
+			5:   "patch-br-int-to-provnet-x",
+			100: "ovn-00000001-0",
+		},
+		PortByName: map[string]*state.Port{
+			"provnet-x": {UUID: "pn", LogicalPort: "provnet-x", Type: "localnet", DPKey: 9},
+		},
+		PortByUUID: map[string]*state.Port{
+			"pn": {UUID: "pn", LogicalPort: "provnet-x", Type: "localnet", DPKey: 9},
+		},
+		Datapaths: map[uint64]*state.Datapath{
+			9: {TunnelKey: 9, Type: "logical-switch", Name: "neutron-n1", Name2: "probe-net"},
+		},
+	}
+	st.SetCMS(e.cms)
 	res := &scrapeResult{
 		sbLoaded: true,
-		st: &state.State{
-			ChassisID: "test-ch",
-			IfNameByOfPort: map[int64]string{
-				2:   "tap00000000-01",
-				5:   "patch-br-int-to-provnet-x",
-				100: "ovn-00000001-0",
-			},
-			PortByName: map[string]*state.Port{
-				"provnet-x": {UUID: "pn", LogicalPort: "provnet-x", Type: "localnet", DPKey: 9},
-			},
-			PortByUUID: map[string]*state.Port{
-				"pn": {UUID: "pn", LogicalPort: "provnet-x", Type: "localnet", DPKey: 9},
-			},
-			Datapaths: map[uint64]*state.Datapath{
-				9: {TunnelKey: 9, Type: "logical-switch", Name: "neutron-n1", Name2: "probe-net"},
-			},
-		},
+		st:       st,
 		portStats: []ofclient.PortStat{
 			{PortNo: 2, RxPackets: 10, TxPackets: 20, RxBytes: 30, TxBytes: 40,
 				RxDropped: 1, TxDropped: 2, RxErrors: 3, TxErrors: 4},
@@ -128,7 +130,7 @@ func TestEmitPortStats(t *testing.T) {
 }
 
 func TestEmitAggregate(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int"}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{Bridge: "br-int"}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	res := &scrapeResult{
 		st:  &state.State{ChassisID: "test-ch"},
 		agg: &ofclient.AggregateStat{PacketCount: 111, ByteCount: 222, FlowCount: 333},
@@ -156,7 +158,7 @@ func TestEmitAggregate(t *testing.T) {
 func TestEmitPortStatsClampsUnsupported(t *testing.T) {
 	// ovs-vswitchd reports unsupported counters (drops/errors on tunnels,
 	// patch ports) as all-ones; the exporter must not emit UINT64_MAX.
-	e := New(&config.Config{Bridge: "br-int"}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{Bridge: "br-int"}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	res := &scrapeResult{
 		st: &state.State{
 			ChassisID:      "test-ch",
@@ -193,7 +195,7 @@ func TestEmitPortStatsClampsUnsupported(t *testing.T) {
 // still emit the bridge-level port statistics with fallback "ofport:<N>"
 // labels (OVN 24.03 regression: SB schema 20.33 vs exporter 21.8).
 func TestEmitPortStatsWithoutSB(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int"}, log.New(io.Discard, "test ", 0))
+	e := New(&config.Config{Bridge: "br-int"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	res := &scrapeResult{
 		st: nil,
 		portStats: []ofclient.PortStat{
@@ -227,7 +229,7 @@ func TestEmitPortStatsWithoutSB(t *testing.T) {
 }
 
 func TestEmitPortStatsSBOutageWithOVS(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int"}, log.New(io.Discard, "test ", 0))
+	e := New(&config.Config{Bridge: "br-int"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	res := &scrapeResult{
 		st: nil,
 		ovs: &state.State{
@@ -284,7 +286,7 @@ func TestEmitPortStatsWithoutSBLoadedFallsBackToIfaceID(t *testing.T) {
 	// Models --collector.router-ports=false --collector.vm-ports=false --collector.fip=false:
 	// collect() aliases res.st = res.ovs with sbLoaded=false. emitPortStats must
 	// still preserve the iface-id fallback in the port label instead of clearing it.
-	e := New(&config.Config{Bridge: "br-int"}, log.New(io.Discard, "test ", 0))
+	e := New(&config.Config{Bridge: "br-int"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer e.Close()
 
 	ovs := &state.State{

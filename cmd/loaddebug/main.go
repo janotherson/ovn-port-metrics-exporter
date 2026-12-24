@@ -8,18 +8,23 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"slices"
 	"sort"
 	"time"
 
+	"github.com/janotherson/ovn-port-metrics-exporter/internal/ovsdbclient"
 	"github.com/janotherson/ovn-port-metrics-exporter/internal/state"
 )
 
 func main() {
 	fs := flag.NewFlagSet("loaddebug", flag.ContinueOnError)
 	nbRaw := fs.String("ovn.nb-endpoint", "", "optional OVN NB DB endpoint(s), comma-separated")
+	sslCA := fs.String("ovn.ssl-ca", "", "path to PEM CA bundle for ssl: OVSDB endpoints")
+	sslCert := fs.String("ovn.ssl-cert", "", "path to PEM client certificate for ssl: OVSDB endpoints")
+	sslKey := fs.String("ovn.ssl-key", "", "path to PEM client private key for ssl: OVSDB endpoints")
+	cmsName := fs.String("cms", "none", "CMS metadata adapter profile (none or openstack)")
 	fip := fs.Bool("fip", true, "include FIP Logical_Flow / Port_Binding.mac queries")
 	omitVIFs := fs.Bool("omit-vifs", false, "filter out VM VIF Port_Binding rows server-side (only when --fip=false)")
 	monitor := fs.Bool("monitor", false, "test monitor_cond_since replica startup instead of one-shot select")
@@ -31,6 +36,16 @@ func main() {
 		if errors.Is(err, flag.ErrHelp) {
 			os.Exit(0)
 		}
+		os.Exit(2)
+	}
+	cms, err := state.NewCMS(*cmsName)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ERR:", err)
+		os.Exit(2)
+	}
+	tlsCfg, err := ovsdbclient.LoadTLSConfig(*sslCA, *sslCert, *sslKey)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ERR:", err)
 		os.Exit(2)
 	}
 	if fs.NArg() > 1 {
@@ -51,21 +66,19 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	var (
-		st  *state.State
-		err error
-	)
-	if *monitor || *omitVIFs || !*fip {
-		loader := state.NewLoaderWithLogger(30*time.Second, log.New(os.Stderr, "", 0))
-		loader.MonitorEnabled = *monitor
-		loader.SelectFallback = !*monitor
-		loader.FIPEnabled = *fip
-		loader.OmitVIFs = *omitVIFs && !*fip
-		defer loader.Close()
-		st, err = loader.LoadSBContext(ctx, endpoints, nbEndpoints)
-	} else {
-		st, err = state.LoadSBContext(ctx, endpoints, nbEndpoints)
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	loader := state.NewLoaderWithLogger(30*time.Second, logger)
+	if tlsCfg != nil {
+		loader.SetTLSConfig(tlsCfg)
 	}
+	loader.CMS = cms
+	loader.MonitorEnabled = *monitor
+	loader.SelectFallback = !*monitor
+	loader.FIPEnabled = *fip
+	loader.OmitVIFs = *omitVIFs && !*fip
+	loader.NeedPortMAC = !*omitVIFs && cms.Name() == "none"
+	defer loader.Close()
+	st, err := loader.LoadSBContext(ctx, endpoints, nbEndpoints)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ERR:", err)
 		os.Exit(1)
@@ -97,6 +110,6 @@ func main() {
 	slices.Sort(dpKeys)
 	for _, k := range dpKeys {
 		dp := st.Datapaths[k]
-		fmt.Printf("dp tk=%d uuid=%q type=%s name2=%s\n", dp.TunnelKey, dp.UUID, dp.Type, dp.Name2)
+		fmt.Printf("dp tk=%d uuid=%q type=%s name=%q name2=%s display=%q\n", dp.TunnelKey, dp.UUID, dp.Type, dp.Name, dp.Name2, st.DisplayName(dp))
 	}
 }

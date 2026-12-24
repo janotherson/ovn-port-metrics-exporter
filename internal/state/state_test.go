@@ -111,8 +111,6 @@ func (f *fakeOVSDB) respond(conn net.Conn, method string, params []any, id int) 
 	f.mu.Lock()
 	delay := f.delay
 	schemaVersion := f.schemaVersion
-	rowsMap := f.rows
-	opErr := f.opErr
 	f.mu.Unlock()
 
 	if delay > 0 {
@@ -139,8 +137,8 @@ func (f *fakeOVSDB) respond(conn net.Conn, method string, params []any, id int) 
 			f.lastOps = append(f.lastOps, op)
 		}
 	}
-	rowsMap = f.rows
-	opErr = f.opErr
+	rowsMap := f.rows
+	opErr := f.opErr
 	f.mu.Unlock()
 	results := make([]map[string]any, len(params)-1)
 	for i := range results {
@@ -763,8 +761,8 @@ func TestRouterPortOptionsPeerAndIsLocalPortGuards(t *testing.T) {
 	lrp := &Port{UUID: "u-lrp", LogicalPort: "r1-to-sw", Type: "patch", TunnelKey: 1, DPKey: 7}
 	st := &State{
 		Datapaths: map[uint64]*Datapath{
-			5: {TunnelKey: 5, Type: "logical-switch", Name2: "net1"},
-			7: {TunnelKey: 7, Type: "logical-router", Name2: "r1"},
+			5: {TunnelKey: 5, Type: "logical-switch", Name: "net1"},
+			7: {TunnelKey: 7, Type: "logical-router", Name: "r1"},
 		},
 		PortByKey:  map[DPPortKey]*Port{{DPKey: 5, PortKey: 2}: lsp, {DPKey: 7, PortKey: 1}: lrp},
 		PortByName: map[string]*Port{"sw-to-r1": lsp, "r1-to-sw": lrp},
@@ -786,7 +784,7 @@ func TestRouterPortOptionsPeerAndIsLocalPortGuards(t *testing.T) {
 		t.Fatal("IsLocalPort must match requested-chassis when Chassis is empty")
 	}
 
-	// 3. buildSBState ignores empty Chassis _uuid so unbound ports cannot match.
+	// 3. buildSBStateWithCMS ignores empty Chassis _uuid so unbound ports cannot match.
 	f := newFakeOVSDB(t)
 	f.rows = map[string][]map[string]any{
 		"Chassis": {

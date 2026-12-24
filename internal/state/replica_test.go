@@ -9,6 +9,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -648,7 +650,7 @@ func TestLoaderSBAgeAndReplicaHealth(t *testing.T) {
 // TestReplicaApplyNormalizesMonitorBatches pins the monitor→select row
 // normalization: monitor batches key rows by UUID without a _uuid column,
 // v1 modify notifications carry per-column old/new pairs, and deletes
-// arrive as empty rows. buildSBState consumes select-format rows, so the
+// arrive as empty rows. buildSBStateWithCMS consumes select-format rows, so the
 // replica must normalize before storing; otherwise the snapshot silently
 // resolves zero ports while looking healthy.
 func TestReplicaApplyNormalizesMonitorBatches(t *testing.T) {
@@ -1300,21 +1302,29 @@ func TestLoaderCacheFreshRespectsNBEndpoints(t *testing.T) {
 }
 
 func TestSBMonitorRequestsNoV1Fallback(t *testing.T) {
-	reqsFIP := sbMonitorRequests(true, false)
+	reqsFIP := sbMonitorRequests(true, false, false)
 	if len(reqsFIP[lfTable]) != 1 || !reqsFIP[lfTable][0].NoV1Fallback {
-		t.Fatalf("sbMonitorRequests(true, false)[%s] = %+v, want NoV1Fallback=true", lfTable, reqsFIP[lfTable])
+		t.Fatalf("sbMonitorRequests(true, false, false)[%s] = %+v, want NoV1Fallback=true", lfTable, reqsFIP[lfTable])
 	}
 
-	reqsOmit := sbMonitorRequests(false, true)
+	reqsOmit := sbMonitorRequests(false, true, false)
 	if len(reqsOmit["Port_Binding"]) != 1 || !reqsOmit["Port_Binding"][0].NoV1Fallback {
-		t.Fatalf("sbMonitorRequests(false, true)[Port_Binding] = %+v, want NoV1Fallback=true", reqsOmit["Port_Binding"])
+		t.Fatalf("sbMonitorRequests(false, true, false)[Port_Binding] = %+v, want NoV1Fallback=true", reqsOmit["Port_Binding"])
 	}
 
-	reqsPlain := sbMonitorRequests(false, false)
+	reqsMAC := sbMonitorRequests(false, false, true)
+	if len(reqsMAC["Port_Binding"]) != 1 || !slices.Contains(reqsMAC["Port_Binding"][0].Columns, "mac") {
+		t.Fatalf("sbMonitorRequests(false, false, true)[Port_Binding] = %+v, want mac column included", reqsMAC["Port_Binding"])
+	}
+	if reqsMAC["Port_Binding"][0].NoV1Fallback {
+		t.Fatalf("sbMonitorRequests(false, false, true)[Port_Binding] unexpectedly set NoV1Fallback=true")
+	}
+
+	reqsPlain := sbMonitorRequests(false, false, false)
 	for table, list := range reqsPlain {
 		for _, entry := range list {
 			if entry.NoV1Fallback {
-				t.Fatalf("sbMonitorRequests(false, false)[%s] unexpectedly set NoV1Fallback=true", table)
+				t.Fatalf("sbMonitorRequests(false, false, false)[%s] unexpectedly set NoV1Fallback=true", table)
 			}
 		}
 	}
@@ -1398,5 +1408,450 @@ func TestReplicaRawLFRowsSmokeCheck(t *testing.T) {
 	snap4, ok := r.Snapshot()
 	if !ok || snap4.RawLFRows != 1 {
 		t.Fatalf("after monitor_cond_since resume ok=%v RawLFRows=%d, want true and 1", ok, snap4.RawLFRows)
+	}
+}
+
+func assertStatesEquivalent(t *testing.T, got, want *State) {
+	t.Helper()
+	if got.SkippedRows != want.SkippedRows {
+		t.Fatalf("SkippedRows = %d, want %d", got.SkippedRows, want.SkippedRows)
+	}
+	if got.RawLFRows != want.RawLFRows {
+		t.Fatalf("RawLFRows = %d, want %d", got.RawLFRows, want.RawLFRows)
+	}
+	if !reflect.DeepEqual(got.Datapaths, want.Datapaths) {
+		t.Fatalf("Datapaths mismatch:\ngot:  %+v\nwant: %+v", got.Datapaths, want.Datapaths)
+	}
+	if !reflect.DeepEqual(got.PortByUUID, want.PortByUUID) {
+		t.Fatalf("PortByUUID mismatch:\ngot:  %+v\nwant: %+v", got.PortByUUID, want.PortByUUID)
+	}
+	if !reflect.DeepEqual(got.PortByKey, want.PortByKey) {
+		t.Fatalf("PortByKey mismatch:\ngot:  %+v\nwant: %+v", got.PortByKey, want.PortByKey)
+	}
+	if !reflect.DeepEqual(got.PortByName, want.PortByName) {
+		t.Fatalf("PortByName mismatch:\ngot:  %+v\nwant: %+v", got.PortByName, want.PortByName)
+	}
+	if !reflect.DeepEqual(got.ChassisNameByUUID, want.ChassisNameByUUID) {
+		t.Fatalf("ChassisNameByUUID mismatch:\ngot:  %+v\nwant: %+v", got.ChassisNameByUUID, want.ChassisNameByUUID)
+	}
+	if !reflect.DeepEqual(got.ChassisByEncapIP, want.ChassisByEncapIP) {
+		t.Fatalf("ChassisByEncapIP mismatch:\ngot:  %+v\nwant: %+v", got.ChassisByEncapIP, want.ChassisByEncapIP)
+	}
+	if !reflect.DeepEqual(got.FIPs, want.FIPs) {
+		t.Fatalf("FIPs mismatch:\ngot:  %+v\nwant: %+v", got.FIPs, want.FIPs)
+	}
+	if !reflect.DeepEqual(got.PortsByIP, want.PortsByIP) {
+		t.Fatalf("PortsByIP mismatch:\ngot:  %+v\nwant: %+v", got.PortsByIP, want.PortsByIP)
+	}
+}
+
+func snapshotFromRawRows(t *testing.T, r *sbReplica) *State {
+	t.Helper()
+	r.mu.Lock()
+	res := make(map[string][]ovsdbclient.Row, len(r.rows))
+	for table, rows := range r.rows {
+		out := make([]ovsdbclient.Row, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, row)
+		}
+		res[table] = out
+	}
+	rawLF := len(r.lfRawUUIDs)
+	cms := r.cms
+	r.mu.Unlock()
+	st, err := buildSBStateWithCMS(res, cms)
+	if err != nil {
+		t.Fatalf("buildSBStateWithCMS: %v", err)
+	}
+	st.RawLFRows = rawLF
+	return st
+}
+
+func TestSBReplicaParsedCacheEquivalence(t *testing.T) {
+	r := newSBReplica("tcp:127.0.0.1:6642", true)
+	r.setAlive()
+	defer r.Close()
+
+	// Initial dump with valid rows, skipped rows (bad tunnel_key), and FIP + default LF rows.
+	r.applyCond(ovsdbclient.MonitorChanges{
+		"Chassis": {
+			"ch1": {"initial": map[string]any{"name": "node-1", "encaps": []any{"uuid", "en1"}}},
+		},
+		"Encap": {
+			"en1": {"initial": map[string]any{"ip": "10.10.0.1"}},
+		},
+		"Datapath_Binding": {
+			"dpr":    {"initial": map[string]any{"tunnel_key": float64(1), "external_ids": extMap("logical-router", "lr-1", "name", "r1")}},
+			"dps":    {"initial": map[string]any{"tunnel_key": float64(2), "external_ids": extMap("logical-switch", "ls-1", "name", "s1")}},
+			"dp-bad": {"initial": map[string]any{"tunnel_key": float64(0), "external_ids": extMap("logical-switch", "bad", "name", "bad")}},
+		},
+		"Port_Binding": {
+			"pb1": {"initial": map[string]any{
+				"tunnel_key": float64(10), "logical_port": "vm1", "type": "",
+				"datapath": []any{"uuid", "dps"}, "chassis": []any{"uuid", "ch1"},
+				"mac": setVal("fa:16:3e:00:00:01 10.0.0.10"), "external_ids": extMap("k", "v1"), "options": extMap(),
+			}},
+			"pb-bad": {"initial": map[string]any{
+				"tunnel_key": float64(0), "logical_port": "bad-port", "type": "",
+				"datapath": []any{"uuid", "dps"},
+			}},
+		},
+		lfTable: {
+			"lf-dnat": {"initial": map[string]any{"logical_datapath": []any{"uuid", "dpr"}, "match": `ip4.dst == 203.0.113.10`, "actions": `ct_dnat(10.0.0.10);`}},
+			"lf-snat": {"initial": map[string]any{"logical_datapath": []any{"uuid", "dpr"}, "match": `ip4.src == 10.0.0.10`, "actions": `ct_snat(203.0.113.10);`}},
+			"lf-def":  {"initial": map[string]any{"logical_datapath": []any{"uuid", "dpr"}, "match": `1`, "actions": `next;`}},
+		},
+	}, true, "11111111-1111-1111-1111-111111111111")
+
+	got, ok := r.Snapshot()
+	if !ok {
+		t.Fatal("initial Snapshot failed")
+	}
+	assertStatesEquivalent(t, got, snapshotFromRawRows(t, r))
+
+	// Modify via update2 diff (external_ids + mac + encap IP) and insert pb2.
+	r.applyCond(ovsdbclient.MonitorChanges{
+		"Encap": {
+			"en1": {"modify": map[string]any{"ip": "10.10.0.9"}},
+		},
+		"Port_Binding": {
+			"pb1": {"modify": map[string]any{
+				"external_ids": extMap("k", "v1", "k2", "v2"),
+				"mac":          setVal("fa:16:3e:00:00:01 10.0.0.10", "fa:16:3e:00:00:01 10.0.0.11"),
+			}},
+			"pb2": {"insert": map[string]any{
+				"tunnel_key": float64(11), "logical_port": "vm2", "type": "",
+				"datapath": []any{"uuid", "dps"}, "chassis": []any{"uuid", "ch1"},
+				"mac": setVal("fa:16:3e:00:00:02 10.0.0.20"), "external_ids": extMap(), "options": extMap(),
+			}},
+			"pb-bad": {"modify": map[string]any{"tunnel_key": float64(99)}},
+		},
+	}, false, "22222222-2222-2222-2222-222222222222")
+
+	got, ok = r.Snapshot()
+	if !ok {
+		t.Fatal("after modify Snapshot failed")
+	}
+	assertStatesEquivalent(t, got, snapshotFromRawRows(t, r))
+
+	// Delete skipped DP and FIP snat half.
+	r.applyCond(ovsdbclient.MonitorChanges{
+		"Datapath_Binding": {
+			"dp-bad": {"delete": nil},
+		},
+		lfTable: {
+			"lf-snat": {"delete": nil},
+		},
+	}, false, "33333333-3333-3333-3333-333333333333")
+
+	got, ok = r.Snapshot()
+	if !ok {
+		t.Fatal("after delete Snapshot failed")
+	}
+	assertStatesEquivalent(t, got, snapshotFromRawRows(t, r))
+}
+
+func TestSBReplicaParsedCacheOutOfOrderDP(t *testing.T) {
+	r := newSBReplica("tcp:127.0.0.1:6642", false)
+	r.setAlive()
+	defer r.Close()
+
+	// Port_Binding arrives before its Datapath_Binding.
+	r.applyCond(ovsdbclient.MonitorChanges{
+		"Port_Binding": {
+			"pb1": {"initial": map[string]any{
+				"tunnel_key": float64(7), "logical_port": "vm1", "type": "",
+				"datapath": []any{"uuid", "dp1"}, "external_ids": extMap(), "options": extMap(),
+			}},
+		},
+	}, true, "11111111-1111-1111-1111-111111111111")
+
+	snap1, ok := r.Snapshot()
+	if !ok {
+		t.Fatal("snap1 failed")
+	}
+	p1 := snap1.PortByUUID["pb1"]
+	if p1 == nil || p1.DPKey != 0 {
+		t.Fatalf("snap1 pb1 DPKey = %+v, want 0", p1)
+	}
+
+	// Datapath_Binding arrives with tunnel_key=42.
+	r.applyCond(ovsdbclient.MonitorChanges{
+		"Datapath_Binding": {
+			"dp1": {"insert": map[string]any{
+				"tunnel_key": float64(42), "external_ids": extMap("logical-switch", "ls-1", "name", "s1"),
+			}},
+		},
+	}, false, "22222222-2222-2222-2222-222222222222")
+
+	snap2, ok := r.Snapshot()
+	if !ok {
+		t.Fatal("snap2 failed")
+	}
+	p2 := snap2.PortByUUID["pb1"]
+	if p2 == nil || p2.DPKey != 42 || snap2.PortByKey[DPPortKey{DPKey: 42, PortKey: 7}] != p2 {
+		t.Fatalf("snap2 pb1 = %+v, want DPKey=42 indexed in PortByKey", p2)
+	}
+	if len(snap2.PortByDP[42]) != 1 || snap2.PortByDP[42][0] != p2 {
+		t.Fatalf("snap2 PortByDP[42] = %+v, want [p2]", snap2.PortByDP[42])
+	}
+	// Earlier snapshot's *Port must NOT have been mutated.
+	if p1.DPKey != 0 {
+		t.Fatalf("snap1 pb1 was mutated in place: DPKey=%d, want 0", p1.DPKey)
+	}
+
+	// Datapath_Binding changes tunnel_key to 99.
+	r.applyCond(ovsdbclient.MonitorChanges{
+		"Datapath_Binding": {
+			"dp1": {"modify": map[string]any{"tunnel_key": float64(99)}},
+		},
+	}, false, "33333333-3333-3333-3333-333333333333")
+
+	snap3, ok := r.Snapshot()
+	if !ok {
+		t.Fatal("snap3 failed")
+	}
+	p3 := snap3.PortByUUID["pb1"]
+	if p3 == nil || p3.DPKey != 99 || snap3.PortByKey[DPPortKey{DPKey: 99, PortKey: 7}] != p3 {
+		t.Fatalf("snap3 pb1 = %+v, want DPKey=99", p3)
+	}
+	if p1.DPKey != 0 || p2.DPKey != 42 {
+		t.Fatalf("earlier snapshots mutated: p1.DPKey=%d p2.DPKey=%d, want 0 and 42", p1.DPKey, p2.DPKey)
+	}
+}
+
+func TestSBReplicaParsedCacheImmutabilityRace(t *testing.T) {
+	r := newSBReplica("tcp:127.0.0.1:6642", false)
+	r.setAlive()
+	defer r.Close()
+
+	r.applyCond(ovsdbclient.MonitorChanges{
+		"Datapath_Binding": {
+			"dp1": {"initial": map[string]any{
+				"tunnel_key": float64(1), "external_ids": extMap("logical-switch", "ls-1", "name", "sw-0"),
+			}},
+		},
+		"Port_Binding": {
+			"pb1": {"initial": map[string]any{
+				"tunnel_key": float64(1), "logical_port": "vm1", "type": "",
+				"datapath": []any{"uuid", "dp1"}, "external_ids": extMap("tag", "v0"), "options": extMap(),
+			}},
+		},
+	}, true, "11111111-1111-1111-1111-111111111111")
+
+	baseline, ok := r.Snapshot()
+	if !ok {
+		t.Fatal("baseline Snapshot failed")
+	}
+	baseDP := baseline.Datapaths[1]
+	basePort := baseline.PortByUUID["pb1"]
+	baseDPName := baseDP.Name
+	baseDPKey := basePort.DPKey
+	baseTag := basePort.ExternalIDs["tag"]
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= 200; i++ {
+			r.applyCond(ovsdbclient.MonitorChanges{
+				"Datapath_Binding": {
+					"dp1": {"new": map[string]any{
+						"tunnel_key": float64(i), "external_ids": extMap("logical-switch", "ls-1", "name", fmt.Sprintf("sw-%d", i)),
+					}},
+				},
+				"Port_Binding": {
+					"pb1": {"new": map[string]any{
+						"tunnel_key": float64(1), "logical_port": "vm1", "type": "",
+						"datapath": []any{"uuid", "dp1"}, "external_ids": extMap("tag", fmt.Sprintf("v%d", i)), "options": extMap(),
+					}},
+				},
+			}, false, fmt.Sprintf("00000000-0000-0000-0000-%012d", i))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if st, ok := r.Snapshot(); ok {
+				for _, p := range st.PortByUUID {
+					_ = p.DPKey
+					_ = p.ExternalIDs["tag"]
+				}
+				for _, dp := range st.Datapaths {
+					_ = dp.Name
+				}
+			}
+		}
+	}()
+	wg.Wait()
+
+	if baseDP.Name != baseDPName || basePort.DPKey != baseDPKey || basePort.ExternalIDs["tag"] != baseTag {
+		t.Fatalf("baseline snapshot mutated: dp.Name=%q p.DPKey=%d p.tag=%q",
+			baseDP.Name, basePort.DPKey, basePort.ExternalIDs["tag"])
+	}
+}
+
+func BenchmarkSBReplicaSnapshot(b *testing.B) {
+	r := newSBReplica("tcp:127.0.0.1:6642", true)
+	r.setAlive()
+	defer r.Close()
+
+	dpRows := map[string]ovsdbclient.Row{
+		"dpr": {"initial": map[string]any{"tunnel_key": float64(1), "external_ids": extMap("logical-router", "lr-1", "name", "r1")}},
+		"dps": {"initial": map[string]any{"tunnel_key": float64(2), "external_ids": extMap("logical-switch", "ls-1", "name", "s1")}},
+	}
+	pbRows := make(map[string]ovsdbclient.Row, 2000)
+	for i := 1; i <= 2000; i++ {
+		pbRows[fmt.Sprintf("pb-%d", i)] = ovsdbclient.Row{
+			"initial": map[string]any{
+				"tunnel_key":   float64(i),
+				"logical_port": fmt.Sprintf("vm-%d", i),
+				"type":         "",
+				"datapath":     []any{"uuid", "dps"},
+				"mac":          setVal(fmt.Sprintf("fa:16:3e:00:%02x:%02x 10.0.%d.%d", (i>>8)&0xff, i&0xff, (i>>8)&0xff, i&0xff)),
+				"external_ids": extMap("neutron:device_id", fmt.Sprintf("dev-%d", i)),
+				"options":      extMap(),
+			},
+		}
+	}
+	lfRows := make(map[string]ovsdbclient.Row, 400)
+	for i := 1; i <= 200; i++ {
+		ip := fmt.Sprintf("10.0.%d.%d", (i>>8)&0xff, i&0xff)
+		fip := fmt.Sprintf("203.0.113.%d", i%250+1)
+		lfRows[fmt.Sprintf("dnat-%d", i)] = ovsdbclient.Row{"initial": map[string]any{
+			"logical_datapath": []any{"uuid", "dpr"},
+			"match":            fmt.Sprintf(`ip4.dst == %s && inport == "lrp-ext"`, fip),
+			"actions":          fmt.Sprintf(`ct_dnat(%s);`, ip),
+		}}
+		lfRows[fmt.Sprintf("snat-%d", i)] = ovsdbclient.Row{"initial": map[string]any{
+			"logical_datapath": []any{"uuid", "dpr"},
+			"match":            fmt.Sprintf(`ip4.src == %s && outport == "lrp-ext"`, ip),
+			"actions":          fmt.Sprintf(`eth.src = fa:16:3e:00:00:01; ct_snat(%s);`, fip),
+		}}
+	}
+	r.applyCond(ovsdbclient.MonitorChanges{
+		"Datapath_Binding": dpRows,
+		"Port_Binding":     pbRows,
+		lfTable:            lfRows,
+	}, true, "00000000-0000-0000-0000-000000000001")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r.applyCond(ovsdbclient.MonitorChanges{
+			"Port_Binding": {
+				"pb-1": {"new": map[string]any{
+					"tunnel_key":   float64(1),
+					"logical_port": "vm-1",
+					"type":         "",
+					"datapath":     []any{"uuid", "dps"},
+					"mac":          setVal("fa:16:3e:00:00:01 10.0.0.1"),
+					"external_ids": extMap("neutron:device_id", fmt.Sprintf("dev-%d", i)),
+					"options":      extMap(),
+				}},
+			},
+		}, false, fmt.Sprintf("00000000-0000-0000-0000-%012d", i+2))
+		if _, ok := r.Snapshot(); !ok {
+			b.Fatal("Snapshot returned false")
+		}
+	}
+}
+
+func TestSBReplicaSnapshotIncrementalGenVsEpochReset(t *testing.T) {
+	r := newSBReplica("tcp:127.0.0.1:6642", true)
+	r.setAlive()
+	defer r.Close()
+
+	r.applyCond(ovsdbclient.MonitorChanges{
+		"Datapath_Binding": {
+			"dp1": {"initial": map[string]any{
+				"tunnel_key": float64(1), "external_ids": extMap("logical-switch", "ls-1", "name", "s1"),
+			}},
+		},
+		"Port_Binding": {
+			"pb1": {"initial": map[string]any{
+				"tunnel_key": float64(1), "logical_port": "vm1", "type": "",
+				"datapath": []any{"uuid", "dp1"}, "external_ids": extMap(), "options": extMap(),
+			}},
+		},
+	}, true, "11111111-1111-1111-1111-111111111111")
+
+	prevHook := buildHook
+	t.Cleanup(func() { buildHook = prevHook })
+
+	// Incremental update during unlocked build returns valid snapshot without caching stale r.built.
+	buildHook = func(rep *sbReplica) {
+		rep.applyCond(ovsdbclient.MonitorChanges{
+			"Port_Binding": {
+				"pb2": {"insert": map[string]any{
+					"tunnel_key": float64(2), "logical_port": "vm2", "type": "",
+					"datapath": []any{"uuid", "dp1"}, "external_ids": extMap(), "options": extMap(),
+				}},
+			},
+		}, false, "22222222-2222-2222-2222-222222222222")
+	}
+	st, ok := r.Snapshot()
+	if !ok || st == nil {
+		t.Fatal("expected valid snapshot when incremental update raced unlocked build")
+	}
+	if len(st.PortByUUID) != 1 {
+		t.Fatalf("expected consistent pre-delta snapshot with 1 port, got %d", len(st.PortByUUID))
+	}
+	r.mu.Lock()
+	built := r.built
+	r.mu.Unlock()
+	if built != nil {
+		t.Fatal("stale snapshot must not be cached into r.built when gen bumped mid-build")
+	}
+
+	// Next snapshot observes the incremental update and caches it.
+	buildHook = nil
+	st2, ok := r.Snapshot()
+	if !ok || len(st2.PortByUUID) != 2 {
+		t.Fatalf("expected updated snapshot with 2 ports, got ok=%v n=%d", ok, len(st2.PortByUUID))
+	}
+
+	// Non-candidate Logical_Flow zero <-> non-zero transition updates RawLFRows
+	// without mutating prior snapshots, while non-zero -> non-zero churn keeps
+	// the cached snapshot pointer intact (verified in TestReplicaFiltersNonFIPLogicalFlows).
+	r.applyCond(ovsdbclient.MonitorChanges{
+		lfTable: {
+			"lf-noncand-1": {"insert": map[string]any{
+				"logical_datapath": []any{"uuid", "dp1"},
+				"match":            "1",
+				"actions":          "next;",
+			}},
+		},
+	}, false, "33333333-3333-3333-3333-333333333333")
+	st3, ok := r.Snapshot()
+	if !ok || st3.RawLFRows != 1 {
+		t.Fatalf("expected RawLFRows=1 after non-candidate LF insert, got ok=%v raw=%d", ok, st3.RawLFRows)
+	}
+	if st2.RawLFRows != 0 {
+		t.Fatalf("prior published snapshot RawLFRows mutated: got %d, want 0", st2.RawLFRows)
+	}
+	r.applyCond(ovsdbclient.MonitorChanges{
+		lfTable: {
+			"lf-noncand-2": {"insert": map[string]any{
+				"logical_datapath": []any{"uuid", "dp1"},
+				"match":            "1",
+				"actions":          "next;",
+			}},
+		},
+	}, false, "44444444-4444-4444-4444-444444444444")
+	st4, ok := r.Snapshot()
+	if !ok || st4 != st3 {
+		t.Fatalf("expected non-zero -> non-zero non-candidate LF churn to reuse cached snapshot (%p vs %p)", st4, st3)
+	}
+
+	// Force rebuild by clearing r.built, then trigger an epoch reset inside buildHook -> must return (nil, false).
+	r.mu.Lock()
+	r.built = nil
+	r.mu.Unlock()
+	buildHook = func(rep *sbReplica) {
+		rep.setAlive()
+	}
+	if stReset, ok := r.Snapshot(); ok || stReset != nil {
+		t.Fatalf("expected (nil, false) when epoch reset mid-build, got ok=%v st=%v", ok, stReset)
 	}
 }

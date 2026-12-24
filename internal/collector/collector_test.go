@@ -7,7 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -69,9 +69,18 @@ func collectNamed(t *testing.T, ch <-chan prometheus.Metric) []namedMetric {
 	return out
 }
 
+func mustOpenStackCMS(t *testing.T) state.CMS {
+	t.Helper()
+	cms, err := state.NewCMS("openstack")
+	if err != nil {
+		t.Fatalf("NewCMS(openstack): %v", err)
+	}
+	return cms
+}
+
 func TestInfoEmitted(t *testing.T) {
-	cfg := &config.Config{VMPortsEnabled: true}
-	e := New(cfg, log.New(os.Stderr, "test ", 0))
+	cfg := &config.Config{CMS: "openstack", VMPortsEnabled: true}
+	e := New(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	portA := &state.Port{UUID: "a", LogicalPort: "lrp-x", Type: "patch", TunnelKey: 1, DPKey: 7,
 		ExternalIDs: map[string]string{"neutron:network_name": "probe-net-2"}}
@@ -91,6 +100,7 @@ func TestInfoEmitted(t *testing.T) {
 		PortByName: map[string]*state.Port{"lrp-x": portA, "x": lspA, "vm1": portB},
 		PortByDP:   map[uint64][]*state.Port{7: {portA}, 5: {portB}},
 	}
+	st.SetCMS(e.cms)
 
 	ch := make(chan prometheus.Metric, 200)
 	go func() {
@@ -98,15 +108,19 @@ func TestInfoEmitted(t *testing.T) {
 		e.emitVMInfo(ch, &scrapeResult{st: st}, "test-ch")
 		close(ch)
 	}()
-	metrics := collect(t, ch)
+	metrics := collectNamed(t, ch)
 
 	var routerInfo, vmInfo *dto.Metric
-	for _, d := range metrics {
-		switch l := labels(d); {
-		case l["port"] == "lrp-x" && l["kind"] == "router":
-			routerInfo = d
-		case l["port"] == "vm1" && l["kind"] == "vm":
-			vmInfo = d
+	for _, m := range metrics {
+		switch m.desc {
+		case e.routerInfo:
+			if labels(m.d)["port"] == "lrp-x" {
+				routerInfo = m.d
+			}
+		case e.vmInfo:
+			if labels(m.d)["port"] == "vm1" {
+				vmInfo = m.d
+			}
 		}
 	}
 	if len(metrics) != 2 || routerInfo == nil || vmInfo == nil {
@@ -121,8 +135,8 @@ func TestInfoEmitted(t *testing.T) {
 		t.Errorf("router info addresses = %q, want %q", rl["addresses"], want)
 	}
 	vl := labels(vmInfo)
-	if vl["network"] != "probe-net-2" || vl["project_id"] != "proj" {
-		t.Errorf("vm info labels = %v, want network=probe-net-2 project_id=proj", vl)
+	if vl["network"] != "probe-net-2" || vl["project_id"] != "proj" || vl["device_id"] != "inst-1" {
+		t.Errorf("vm info labels = %v, want network=probe-net-2 project_id=proj device_id=inst-1", vl)
 	}
 	if want := "192.0.2.15/24"; vl["addresses"] != want {
 		t.Errorf("vm info addresses = %q, want %q", vl["addresses"], want)
@@ -130,13 +144,18 @@ func TestInfoEmitted(t *testing.T) {
 }
 
 func TestRouterPortAddressesChassisredirect(t *testing.T) {
-	lsp := &state.Port{UUID: "a2", LogicalPort: "x", Type: "patch",
+	lsp := &state.Port{UUID: "a2", LogicalPort: "x", Type: "patch", DPKey: 5,
 		ExternalIDs: map[string]string{"neutron:cidrs": "10.0.0.1/24 10.0.0.1/24"}}
-	lrp := &state.Port{UUID: "a", LogicalPort: "lrp-x", Type: "patch"}
-	cr := &state.Port{UUID: "b", LogicalPort: "cr-lrp-x", Type: "chassisredirect"}
+	lrp := &state.Port{UUID: "a", LogicalPort: "lrp-x", Type: "patch", DPKey: 7}
+	cr := &state.Port{UUID: "b", LogicalPort: "cr-lrp-x", Type: "chassisredirect", DPKey: 7}
 	st := &state.State{
+		Datapaths: map[uint64]*state.Datapath{
+			5: {TunnelKey: 5, Type: "logical-switch"},
+			7: {TunnelKey: 7, Type: "logical-router"},
+		},
 		PortByName: map[string]*state.Port{"lrp-x": lrp, "x": lsp},
 	}
+	st.SetCMS(mustOpenStackCMS(t))
 	got := st.RouterPortAddresses(cr)
 	if len(got) != 1 || got[0] != "10.0.0.1/24" {
 		t.Errorf("RouterPortAddresses(cr) = %v, want [10.0.0.1/24] (dedup via LSP peer)", got)
@@ -150,7 +169,7 @@ func TestRouterPortAddressesChassisredirect(t *testing.T) {
 
 // TestRouterPortNetworkPeerSwitchWins pins the semantic network resolution:
 // the network label comes from DisplayName of the PEER logical-switch
-// datapath (same label space as the VM-side ovn_port_info network), NOT from
+// datapath (same label space as the VM-side ovn_vm_port_info network), NOT from
 // the LRP's own neutron:network_name external id — on live neutron the LRP
 // ext-id ("neutron-<uuid>") differs from the LS name2
 // ("<name>-<uuid_nodashes>") and the two label spaces are disjoint. The
@@ -170,6 +189,7 @@ func TestRouterPortNetworkPeerSwitchWins(t *testing.T) {
 		PortByName: map[string]*state.Port{"lrp-x": lrp, "cr-lrp-x": cr, "x": lsp},
 		PortByDP:   map[uint64][]*state.Port{7: {lrp, cr}, 5: {lsp}},
 	}
+	st.SetCMS(mustOpenStackCMS(t))
 
 	for _, p := range []*state.Port{lrp, cr} {
 		if got := st.RouterPortNetwork(p); got != switchName2 {
@@ -189,10 +209,10 @@ func TestRouterPortNetworkPeerSwitchWins(t *testing.T) {
 }
 
 // TestRouterInfoNetworkPeerSwitchWins checks the emitRouterInfo wiring: the
-// kind=router info series carries the peer-switch DisplayName even when the
+// ovn_router_port_info series carries the peer-switch DisplayName even when the
 // LRP's own neutron:network_name external id differs.
 func TestRouterInfoNetworkPeerSwitchWins(t *testing.T) {
-	e := New(&config.Config{}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack"}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	lrp := &state.Port{UUID: "a", LogicalPort: "lrp-x", Type: "patch", TunnelKey: 1, DPKey: 7,
 		ExternalIDs: map[string]string{"neutron:network_name": "neutron-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}}
@@ -205,6 +225,7 @@ func TestRouterInfoNetworkPeerSwitchWins(t *testing.T) {
 		PortByName: map[string]*state.Port{"lrp-x": lrp, "x": lsp},
 		PortByDP:   map[uint64][]*state.Port{7: {lrp}},
 	}
+	st.SetCMS(e.cms)
 
 	ch := make(chan prometheus.Metric, 8)
 	go func() {
@@ -222,7 +243,7 @@ func TestRouterInfoNetworkPeerSwitchWins(t *testing.T) {
 }
 
 func TestInfoFiltersNonRouterPorts(t *testing.T) {
-	e := New(&config.Config{}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	portL := &state.Port{UUID: "l", LogicalPort: "lsp-local", Type: "localnet", TunnelKey: 2, DPKey: 7}
 	st := &state.State{
 		Datapaths: map[uint64]*state.Datapath{
@@ -245,7 +266,7 @@ func TestInfoFiltersNonRouterPorts(t *testing.T) {
 }
 
 func TestVMInfoOnlyLocalPorts(t *testing.T) {
-	e := New(&config.Config{}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	local := &state.Port{UUID: "l1", LogicalPort: "vm-local", Type: "", TunnelKey: 2, DPKey: 5, Chassis: "ch-1"}
 	remote := &state.Port{UUID: "l2", LogicalPort: "vm-remote", Type: "", TunnelKey: 3, DPKey: 5, Chassis: "ch-2"}
 	st := &state.State{
@@ -273,7 +294,7 @@ func TestRouterInfoEmittedByEveryChassis(t *testing.T) {
 	// chassis-global inventory labeled with its own chassis, so a dead
 	// exporter cannot take inventory data down with it. Same state, two
 	// chassis -> both emit the same port set.
-	e := New(&config.Config{}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	st := &state.State{
 		Datapaths: map[uint64]*state.Datapath{7: {TunnelKey: 7, Type: "logical-router", Name: "r", Name2: "router-1"}},
 		PortByDP: map[uint64][]*state.Port{7: {
@@ -301,7 +322,7 @@ func TestChassisOverride(t *testing.T) {
 	// not relabel the whole cycle as unknown.
 	res := &scrapeResult{ovs: &state.State{ChassisID: "sys-id"}}
 
-	e := New(&config.Config{}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if got := e.chassisLabel(res); got != "sys-id" {
 		t.Errorf("default chassis = %q, want sys-id", got)
 	}
@@ -309,20 +330,20 @@ func TestChassisOverride(t *testing.T) {
 		t.Errorf("chassis with SB failed = %q, want sys-id", got)
 	}
 
-	e = New(&config.Config{Chassis: "override"}, log.New(os.Stderr, "test ", 0))
+	e = New(&config.Config{Chassis: "override"}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if got := e.chassisLabel(res); got != "override" {
 		t.Errorf("overridden chassis = %q, want override", got)
 	}
 
 	// OVS DB load failure: no identity source at all.
-	e = New(&config.Config{}, log.New(os.Stderr, "test ", 0))
+	e = New(&config.Config{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if got := e.chassisLabel(&scrapeResult{}); got != "unknown" {
 		t.Errorf("chassis without OVS DB = %q, want unknown", got)
 	}
 }
 
 func TestEmitRouterAggregation(t *testing.T) {
-	e := New(&config.Config{Chassis: "override-ch", TrafficChassisRollup: true}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack", Chassis: "override-ch", TrafficChassisRollup: true}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	st := &state.State{
 		Datapaths: map[uint64]*state.Datapath{
@@ -335,6 +356,7 @@ func TestEmitRouterAggregation(t *testing.T) {
 				ExternalIDs: map[string]string{"neutron:network_name": "probe-net-2"}},
 		},
 	}
+	st.SetCMS(e.cms)
 	oxm := func(meta uint64, reg15 uint32) ofclient.OXM {
 		mb := make([]byte, 8)
 		rb := make([]byte, 4)
@@ -370,16 +392,16 @@ func TestEmitRouterAggregation(t *testing.T) {
 	if len(metrics) != 10 {
 		t.Fatalf("expected 10 aggregated metrics, got %d", len(metrics))
 	}
-	// Exact metric family: the rollup must be emitted on the ovn_traffic_*
+	// Exact metric family: the rollup must be emitted on ovn_router_traffic_*
 	// descs, not on the per-port ovn_port_traffic_* descs with an empty
 	// port label.
 	byDesc := map[*prometheus.Desc][]*dto.Metric{}
 	for _, m := range metrics {
 		byDesc[m.desc] = append(byDesc[m.desc], m.d)
 	}
-	if len(byDesc[e.nodePkts]) != 1 || len(byDesc[e.nodeByts]) != 1 {
+	if len(byDesc[e.routerPkts]) != 1 || len(byDesc[e.routerByts]) != 1 {
 		t.Fatalf("want exactly 1 rollup series per family, got packets=%d bytes=%d",
-			len(byDesc[e.nodePkts]), len(byDesc[e.nodeByts]))
+			len(byDesc[e.routerPkts]), len(byDesc[e.routerByts]))
 	}
 	if len(byDesc[e.netPkts]) != 2 || len(byDesc[e.netByts]) != 2 {
 		t.Fatalf("want exactly 2 network rollup series per family, got packets=%d bytes=%d",
@@ -390,20 +412,20 @@ func TestEmitRouterAggregation(t *testing.T) {
 			len(byDesc[e.trafficPkts]), len(byDesc[e.trafficByts]))
 	}
 	// Rollup sums both ports of the router: packets 10+5+7, bytes 100+50+70.
-	l := labels(byDesc[e.nodePkts][0])
-	if l["kind"] != "router" || l["chassis"] != "override-ch" ||
+	l := labels(byDesc[e.routerPkts][0])
+	if _, hasKind := l["kind"]; hasKind || l["chassis"] != "override-ch" ||
 		l["router"] != "router-1" || l["direction"] != "egress" {
 		t.Errorf("unexpected rollup labels: %v", l)
 	}
-	if got := byDesc[e.nodePkts][0].GetCounter().GetValue(); got != 22 {
+	if got := byDesc[e.routerPkts][0].GetCounter().GetValue(); got != 22 {
 		t.Errorf("rollup packets = %v, want 22", got)
 	}
-	l = labels(byDesc[e.nodeByts][0])
-	if l["kind"] != "router" || l["chassis"] != "override-ch" ||
+	l = labels(byDesc[e.routerByts][0])
+	if _, hasKind := l["kind"]; hasKind || l["chassis"] != "override-ch" ||
 		l["router"] != "router-1" || l["direction"] != "egress" {
 		t.Errorf("unexpected rollup labels: %v", l)
 	}
-	if got := byDesc[e.nodeByts][0].GetCounter().GetValue(); got != 220 {
+	if got := byDesc[e.routerByts][0].GetCounter().GetValue(); got != 220 {
 		t.Errorf("rollup bytes = %v, want 220", got)
 	}
 	// Per-port series stay separate: lrp-x 15/150, lrp-y 7/70.
@@ -438,7 +460,7 @@ func TestEmitRouterAggregation(t *testing.T) {
 }
 
 func TestEmitTableStatsFiltering(t *testing.T) {
-	e := New(&config.Config{}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	res := &scrapeResult{
 		tableStats: []ofclient.TableStat{
 			{TableID: 16, ActiveCount: 5, LookupCount: 100, MatchedCount: 50}, // OVN pipeline table
@@ -483,7 +505,7 @@ func TestEmitTableStatsFiltering(t *testing.T) {
 }
 
 func TestEmitVMAggregation(t *testing.T) {
-	e := New(&config.Config{Chassis: "override-ch", TrafficChassisRollup: true}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack", Chassis: "override-ch", TrafficChassisRollup: true}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	// One logical switch with one local VIF; ofport 8 maps to the OVS
 	// interface backing the logical port (needed for delivery checks and
@@ -501,6 +523,7 @@ func TestEmitVMAggregation(t *testing.T) {
 		PortByName: map[string]*state.Port{"vm1": vm},
 		IfByOfPort: map[int64]string{8: "vm1"},
 	}
+	st.SetCMS(e.cms)
 	oxm := func(meta uint64, reg15 uint32) ofclient.OXM {
 		mb := make([]byte, 8)
 		rb := make([]byte, 4)
@@ -545,22 +568,28 @@ func TestEmitVMAggregation(t *testing.T) {
 		t.Fatalf("want 2 network rollup series per family (ingress+egress), got packets=%d bytes=%d",
 			len(byDesc[e.netPkts]), len(byDesc[e.netByts]))
 	}
-	if len(byDesc[e.nodePkts]) != 2 || len(byDesc[e.nodeByts]) != 2 {
+	if len(byDesc[e.vmChassisPkts]) != 2 || len(byDesc[e.vmChassisByts]) != 2 {
 		t.Fatalf("want 2 rollup series per family (ingress+egress), got packets=%d bytes=%d",
-			len(byDesc[e.nodePkts]), len(byDesc[e.nodeByts]))
+			len(byDesc[e.vmChassisPkts]), len(byDesc[e.vmChassisByts]))
 	}
 	if len(byDesc[e.trafficPkts]) != 2 || len(byDesc[e.trafficByts]) != 2 {
 		t.Fatalf("want 2 per-port series per family (ingress+egress), got packets=%d bytes=%d",
 			len(byDesc[e.trafficPkts]), len(byDesc[e.trafficByts]))
 	}
-	// Rollup: one series per direction, kind=vm, router label empty.
+	// Rollup: one series per direction, only chassis + direction labels.
 	wantRollup := map[string][2]float64{"ingress": {3, 30}, "egress": {4, 40}}
 	for _, m := range metrics {
-		if m.desc != e.nodePkts && m.desc != e.nodeByts {
+		if m.desc != e.vmChassisPkts && m.desc != e.vmChassisByts {
 			continue
 		}
 		l := labels(m.d)
-		if l["kind"] != "vm" || l["chassis"] != "override-ch" || l["router"] != "" {
+		if _, hasKind := l["kind"]; hasKind {
+			t.Errorf("ovn_chassis_vm_traffic_* must not have kind label: %v", l)
+		}
+		if _, hasRouter := l["router"]; hasRouter {
+			t.Errorf("ovn_chassis_vm_traffic_* must not have router label: %v", l)
+		}
+		if l["chassis"] != "override-ch" {
 			t.Errorf("unexpected rollup labels: %v", l)
 		}
 		w, ok := wantRollup[l["direction"]]
@@ -569,7 +598,7 @@ func TestEmitVMAggregation(t *testing.T) {
 			continue
 		}
 		var got float64
-		if m.desc == e.nodePkts {
+		if m.desc == e.vmChassisPkts {
 			got = m.d.GetCounter().GetValue()
 			if got != w[0] {
 				t.Errorf("rollup %s packets = %v, want %v", l["direction"], got, w[0])
@@ -612,8 +641,8 @@ func TestScrapeNetdevOnSessionFailure(t *testing.T) {
 		OfAggregateEnabled:   true,
 		InternalPortsEnabled: true,
 	}
-	e := New(cfg, log.New(os.Stderr, "test ", 0))
-	res := e.scrape()
+	e := New(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	res := e.scrape(t.Context())
 
 	if res.errs["of-session"] == nil {
 		t.Error("expected the session-open failure to be recorded as errs[of-session]")
@@ -652,7 +681,7 @@ func TestCollectNoDuplicateFIPPhaseOnSessionFailure(t *testing.T) {
 		OvsRundir:  filepath.Join(t.TempDir(), "missing"),
 		FIPEnabled: true, // auto-detect mode: TableFIPDnat/TableFIPSnat left at 0
 	}
-	e := New(cfg, log.New(io.Discard, "test ", 0))
+	e := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	reg := prometheus.NewRegistry()
 	if err := reg.Register(e); err != nil {
 		t.Fatalf("register: %v", err)
@@ -677,7 +706,7 @@ func TestCollectNoDuplicateFIPPhaseOnSessionFailure(t *testing.T) {
 	if zeroDump != 0 {
 		t.Errorf("phase=\"0_dump\" emitted %d times with an unresolved FIP pair, want 0", zeroDump)
 	}
-	// The degraded section is still observable: up{kind="fip-router"}=0.
+	// The degraded section is still observable: up{section="fip"}=0.
 	up := 0.0
 	found := false
 	for _, mf := range mfs {
@@ -685,20 +714,20 @@ func TestCollectNoDuplicateFIPPhaseOnSessionFailure(t *testing.T) {
 			continue
 		}
 		for _, m := range mf.GetMetric() {
-			var kind string
+			var section string
 			for _, lp := range m.GetLabel() {
-				if lp.GetName() == "kind" {
-					kind = lp.GetValue()
+				if lp.GetName() == "section" {
+					section = lp.GetValue()
 				}
 			}
-			if kind == "fip-router" {
+			if section == "fip" {
 				found = true
 				up = m.GetGauge().GetValue()
 			}
 		}
 	}
 	if !found || up != 0 {
-		t.Errorf("up{kind=\"fip-router\"} = %v (found=%v), want 0", up, found)
+		t.Errorf("up{section=\"fip\"} = %v (found=%v), want 0", up, found)
 	}
 }
 
@@ -707,7 +736,7 @@ func TestCollectNoDuplicateFIPPhaseOnSessionFailure(t *testing.T) {
 // (kind, network, direction) from the SAME flow pass, values equal to the
 // sum of their member ports, and emitted on their own descs.
 func TestNetworkRollupsRouterAndVM(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch-1", TrafficChassisRollup: true}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack", Chassis: "ch-1", TrafficChassisRollup: true}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	lrpA := &state.Port{UUID: "a", LogicalPort: "lrp-a", Type: "patch", TunnelKey: 1, DPKey: 7,
 		ExternalIDs: map[string]string{"neutron:network_name": "net-a"}}
@@ -732,6 +761,7 @@ func TestNetworkRollupsRouterAndVM(t *testing.T) {
 		},
 		PortByName: map[string]*state.Port{"lrp-a": lrpA, "lrp-b": lrpB},
 	}
+	st.SetCMS(e.cms)
 	oxm := func(meta uint64, reg15 uint32) ofclient.OXM {
 		mb := make([]byte, 8)
 		rb := make([]byte, 4)
@@ -803,12 +833,11 @@ func TestNetworkRollupsRouterAndVM(t *testing.T) {
 
 // TestChassisRollupDisabled pins the --traffic.chassis-rollup=false
 // behavior: the per-chassis network-tier rollup families
-// (ovn_network_traffic_*) and the kind=router object rollups
-// (ovn_traffic_*{kind="router"}) are not emitted, while the per-port
-// families and the kind=vm chassis totals (the only genuinely
-// chassis-local rollup) stay.
+// (ovn_network_traffic_*) and the router rollups
+// (ovn_router_traffic_*) are not emitted, while the per-port
+// families and the VM chassis totals (ovn_chassis_vm_traffic_*) stay.
 func TestChassisRollupDisabled(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch-1", TrafficChassisRollup: false}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack", Chassis: "ch-1", TrafficChassisRollup: false}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	lrp := &state.Port{UUID: "a", LogicalPort: "lrp-a", Type: "patch", TunnelKey: 1, DPKey: 7,
 		ExternalIDs: map[string]string{"neutron:network_name": "net-a"}}
@@ -827,6 +856,7 @@ func TestChassisRollupDisabled(t *testing.T) {
 		PortByName: map[string]*state.Port{"lrp-a": lrp, "vm1": vm},
 		IfByOfPort: map[int64]string{8: "vm1"},
 	}
+	st.SetCMS(e.cms)
 	oxm := func(meta uint64, reg15 uint32) ofclient.OXM {
 		mb := make([]byte, 8)
 		rb := make([]byte, 4)
@@ -885,20 +915,15 @@ func TestChassisRollupDisabled(t *testing.T) {
 			t.Errorf("per-port series label names = %v, want %v", names, wantNames)
 		}
 	}
-	for _, desc := range []*prometheus.Desc{e.netPkts, e.netByts} {
+	for _, desc := range []*prometheus.Desc{e.netPkts, e.netByts, e.routerPkts, e.routerByts} {
 		if len(byDesc[desc]) != 0 {
-			t.Errorf("network rollup %v emitted despite --traffic.chassis-rollup=false", desc)
+			t.Errorf("rollup %v emitted despite --traffic.chassis-rollup=false", desc)
 		}
 	}
-	for _, m := range byDesc[e.nodePkts] {
-		if l := labels(m); l["kind"] == "router" {
-			t.Errorf("kind=router object rollup emitted despite --traffic.chassis-rollup=false: %v", l)
-		}
-	}
-	// Chassis totals (kind=vm, one series per direction) must survive the gate.
-	if len(byDesc[e.nodePkts]) != 2 || len(byDesc[e.nodeByts]) != 2 {
-		t.Errorf("want 2 kind=vm chassis total series per family (ingress+egress), got packets=%d bytes=%d",
-			len(byDesc[e.nodePkts]), len(byDesc[e.nodeByts]))
+	// Chassis totals (ovn_chassis_vm_traffic_*, one series per direction) must survive the gate.
+	if len(byDesc[e.vmChassisPkts]) != 2 || len(byDesc[e.vmChassisByts]) != 2 {
+		t.Errorf("want 2 vm chassis total series per family (ingress+egress), got packets=%d bytes=%d",
+			len(byDesc[e.vmChassisPkts]), len(byDesc[e.vmChassisByts]))
 	}
 }
 
@@ -909,7 +934,7 @@ func TestChassisRollupDisabled(t *testing.T) {
 // each flow contributed a separate port_key-split series, so the same
 // fixture emitted two per-port series.
 func TestRouterFallbackMerge(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch-1", TrafficChassisRollup: true}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack", Chassis: "ch-1", TrafficChassisRollup: true}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	join1 := &state.Port{UUID: "j1", LogicalPort: "join-1", Type: "patch", TunnelKey: 1, DPKey: 5,
 		ExternalIDs: map[string]string{"neutron:network_name": "net-a", "neutron:device_id": "router-uuid"}}
@@ -926,6 +951,7 @@ func TestRouterFallbackMerge(t *testing.T) {
 		// PortByName stays empty: neither the lspRouterPort mapping nor the
 		// lrp-<lsp> naming convention resolves, forcing the fallback path.
 	}
+	st.SetCMS(e.cms)
 	oxm := func(meta uint64, reg15 uint32) ofclient.OXM {
 		mb := make([]byte, 8)
 		rb := make([]byte, 4)
@@ -1163,6 +1189,7 @@ func TestScrapeVMOnlyDumpsTable65(t *testing.T) {
 	cfg := &config.Config{
 		Bridge:             "br-test",
 		OvsRundir:          dir,
+		CMS:                "openstack",
 		RouterPortsEnabled: false,
 		VMPortsEnabled:     true,
 		TableLogToPhy:      65,
@@ -1185,10 +1212,10 @@ func TestScrapeVMOnlyDumpsTable65(t *testing.T) {
 	for _, mf := range mfs {
 		for _, m := range mf.GetMetric() {
 			l := labels(m)
-			if l["kind"] == "router" {
+			if l["kind"] == "router" || l["section"] == "router" {
 				t.Fatalf("unexpected router metric in VM-only mode: %s %v", mf.GetName(), l)
 			}
-			if mf.GetName() == "ovn_port_metrics_up" && l["kind"] == "vm" {
+			if mf.GetName() == "ovn_port_metrics_up" && l["section"] == "vm" {
 				vmUp = m.GetGauge().GetValue()
 			}
 			if mf.GetName() == "ovn_port_traffic_packets_total" && l["kind"] == "vm" {
@@ -1197,7 +1224,7 @@ func TestScrapeVMOnlyDumpsTable65(t *testing.T) {
 		}
 	}
 	if vmUp != 1 {
-		t.Fatalf("up{kind=vm} = %v, want 1", vmUp)
+		t.Fatalf("up{section=vm} = %v, want 1", vmUp)
 	}
 	if gotTraffic["ingress"] != 12 || gotTraffic["egress"] != 7 {
 		t.Fatalf("vm traffic packets = %+v, want ingress=12 egress=7", gotTraffic)
@@ -1241,7 +1268,7 @@ func TestCollectDegradedGatingAndNilLogger(t *testing.T) {
 		close(ch)
 	}()
 	for _, nm := range collectNamed(t, ch) {
-		if nm.desc == e.info || nm.desc == e.trafficPkts || nm.desc == e.seriesEmit {
+		if nm.desc == e.routerInfo || nm.desc == e.vmInfo || nm.desc == e.trafficPkts || nm.desc == e.seriesEmit {
 			t.Fatalf("degraded section emitted %v when routerOK/vmOK=false", nm.desc)
 		}
 	}
@@ -1258,7 +1285,7 @@ func TestCollectDegradedGatingAndNilLogger(t *testing.T) {
 }
 
 func TestEmitRouterInfoConsistentExtGWOnOrder(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int", Chassis: "ch-1"}, log.New(os.Stderr, "test ", 0))
+	e := New(&config.Config{CMS: "openstack", Bridge: "br-int", Chassis: "ch-1"}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	defer e.loader.Close()
 
 	cr := &state.Port{
@@ -1301,6 +1328,7 @@ func TestEmitRouterInfoConsistentExtGWOnOrder(t *testing.T) {
 					lrp.LogicalPort: lrp,
 				},
 			}
+			st.SetCMS(e.cms)
 			ch := make(chan prometheus.Metric, 8)
 			n := e.emitRouterInfo(ch, &scrapeResult{st: st}, "ch-1")
 			close(ch)
@@ -1330,7 +1358,7 @@ func TestEmitRouterInfoConsistentExtGWOnOrder(t *testing.T) {
 // and a misleading 0 must not be reported. ovs_db_load always runs and
 // stays unconditional.
 func TestOvnDBLoadPhaseOnlyWhenRan(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch", RouterPortsEnabled: true}, log.New(io.Discard, "", 0))
+	e := New(&config.Config{Chassis: "ch", RouterPortsEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer e.loader.Close()
 	countPhase := func(res *scrapeResult, phase string) int {
 		ch := make(chan prometheus.Metric, 64)
@@ -1365,7 +1393,7 @@ func TestOvnDBLoadPhaseOnlyWhenRan(t *testing.T) {
 func TestFlowsSeenDecoupledFromSB(t *testing.T) {
 	e := New(&config.Config{Chassis: "ch", RouterPortsEnabled: true, VMPortsEnabled: true,
 		TableLogToPhy: 65, TablePhyToLog: 0},
-		log.New(io.Discard, "", 0))
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer e.loader.Close()
 	flowsSeen := func(res *scrapeResult) map[string]float64 {
 		ch := make(chan prometheus.Metric, 64)
@@ -1398,11 +1426,11 @@ func TestFlowsSeenDecoupledFromSB(t *testing.T) {
 }
 
 // TestSeriesEmittedTable pins the series_emitted parity: the table-stats
-// section reports series_emitted{kind="table"} like the interface and
+// section reports series_emitted{section="table"} like the bridge_port and
 // internal sections do (the return value of emitTableStats used to be
 // discarded).
 func TestSeriesEmittedTable(t *testing.T) {
-	e := New(&config.Config{Chassis: "ch", OfTableStatsEnabled: true}, log.New(io.Discard, "", 0))
+	e := New(&config.Config{Chassis: "ch", OfTableStatsEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer e.loader.Close()
 	res := &scrapeResult{
 		tableStats: []ofclient.TableStat{
@@ -1417,15 +1445,15 @@ func TestSeriesEmittedTable(t *testing.T) {
 	}()
 	found := false
 	for _, m := range collectNamed(t, ch) {
-		if m.desc == e.seriesEmit && labels(m.d)["kind"] == "table" {
+		if m.desc == e.seriesEmit && labels(m.d)["section"] == "table" {
 			found = true
 			if m.d.GetGauge().GetValue() != 3 {
-				t.Errorf("series_emitted{kind=table} = %v, want 3 (1 pipeline table x 3 families)", m.d.GetGauge().GetValue())
+				t.Errorf("series_emitted{section=table} = %v, want 3 (1 pipeline table x 3 families)", m.d.GetGauge().GetValue())
 			}
 		}
 	}
 	if !found {
-		t.Fatal("series_emitted{kind=table} must be emitted when table stats ran")
+		t.Fatal("series_emitted{section=table} must be emitted when table stats ran")
 	}
 }
 
@@ -1446,7 +1474,7 @@ func TestNoOFPhaseSeriesOnDeadSession(t *testing.T) {
 		OfPortStatsEnabled:  true,
 		OfTableStatsEnabled: true,
 	}
-	e := New(cfg, log.New(io.Discard, "test ", 0))
+	e := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer e.loader.Close()
 	reg := prometheus.NewRegistry()
 	if err := reg.Register(e); err != nil {
@@ -1497,7 +1525,7 @@ func TestNoOFPhaseSeriesOnDeadSession(t *testing.T) {
 // winner (the labels would flap between scrapes) — the lowest-UUID row wins
 // on every repeated emission.
 func TestEmitRouterInfoDeterministicDedup(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int", Chassis: "ch-1"}, log.New(io.Discard, "", 0))
+	e := New(&config.Config{CMS: "openstack", Bridge: "br-int", Chassis: "ch-1"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer e.loader.Close()
 
 	// SB churn: two logical-router datapath rows resolving to the same
@@ -1515,6 +1543,7 @@ func TestEmitRouterInfoDeterministicDedup(t *testing.T) {
 			8: {portB},
 		},
 	}
+	st.SetCMS(e.cms)
 	emit := func() string {
 		ch := make(chan prometheus.Metric, 8)
 		go func() {
@@ -1541,7 +1570,7 @@ func TestEmitRouterInfoDeterministicDedup(t *testing.T) {
 // neutron:device_id beats unbound rows regardless of UUID, and lowest UUID breaks ties
 // among bound rows.
 func TestEmitVMInfoDeterministicDedup(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int", Chassis: "ch-1"}, log.New(io.Discard, "", 0))
+	e := New(&config.Config{CMS: "openstack", Bridge: "br-int", Chassis: "ch-1"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer e.Close()
 
 	sw := &state.Datapath{TunnelKey: 5, Type: "logical-switch", Name2: "sw1"}
@@ -1559,6 +1588,7 @@ func TestEmitVMInfoDeterministicDedup(t *testing.T) {
 		Datapaths:  map[uint64]*state.Datapath{5: sw},
 		PortByUUID: map[string]*state.Port{"000": unbound, "aaa": boundA, "bbb": boundB},
 	}
+	st.SetCMS(e.cms)
 	emit := func() string {
 		ch := make(chan prometheus.Metric, 8)
 		go func() {
@@ -1579,7 +1609,177 @@ func TestEmitVMInfoDeterministicDedup(t *testing.T) {
 }
 
 func TestExporterCloseIdempotent(t *testing.T) {
-	e := New(&config.Config{Bridge: "br-int", Chassis: "ch-1"}, log.New(io.Discard, "", 0))
+	e := New(&config.Config{Bridge: "br-int", Chassis: "ch-1"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	e.Close()
 	e.Close()
+}
+
+func TestCMSNoneVsOpenStackEmissionAndWiring(t *testing.T) {
+	// Verify NeedPortMAC wiring in collector.New.
+	for _, tc := range []struct {
+		name          string
+		cms           string
+		routerEnabled bool
+		vmEnabled     bool
+		wantMAC       bool
+	}{
+		{"none_router_on", "none", true, false, true},
+		{"none_vm_on", "none", false, true, true},
+		{"empty_vm_on", "", false, true, true},
+		{"openstack_both_on", "openstack", true, true, false},
+		{"none_both_off", "none", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := New(&config.Config{CMS: tc.cms, RouterPortsEnabled: tc.routerEnabled, VMPortsEnabled: tc.vmEnabled}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			defer e.Close()
+			if e.loader.NeedPortMAC != tc.wantMAC {
+				t.Fatalf("NeedPortMAC = %v, want %v", e.loader.NeedPortMAC, tc.wantMAC)
+			}
+		})
+	}
+
+	buildFixture := func(cms state.CMS) *state.State {
+		lr := &state.Datapath{TunnelKey: 7, Type: "logical-router", Name: "native-r1", Name2: "os-r1"}
+		sw := &state.Datapath{TunnelKey: 5, Type: "logical-switch", Name: "native-sw1", Name2: "os-sw1"}
+		lrp := &state.Port{
+			UUID: "lrp-u", LogicalPort: "lrp-native", Type: "patch", TunnelKey: 1, DPKey: 7,
+			Options: map[string]string{"peer": "lsp-native"},
+			ExternalIDs: map[string]string{
+				"neutron:network_name": "os-ext-net",
+				"neutron:is_ext_gw":    "True",
+			},
+			Addresses: []string{"192.0.2.1"},
+		}
+		lsp := &state.Port{
+			UUID: "lsp-u", LogicalPort: "lsp-native", Type: "patch", TunnelKey: 1, DPKey: 5,
+			Options: map[string]string{"peer": "lrp-native"},
+			ExternalIDs: map[string]string{
+				"neutron:cidrs": "198.51.100.1/24",
+			},
+			Addresses: []string{"192.0.2.2"},
+		}
+		vm := &state.Port{
+			UUID: "vm-u", LogicalPort: "vm-native", Type: "", TunnelKey: 2, DPKey: 5, Chassis: "ch-u",
+			ExternalIDs: map[string]string{
+				"neutron:project_id":   "os-proj",
+				"neutron:device_id":    "os-dev",
+				"neutron:device_owner": "compute:nova",
+				"neutron:port_name":    "os-port",
+				"neutron:port_fip":     "203.0.113.10",
+				"neutron:cidrs":        "10.99.0.5/24",
+			},
+			Addresses: []string{"10.0.0.5"},
+		}
+		st := &state.State{
+			ChassisID:         "ch-1",
+			ChassisNameByUUID: map[string]string{"ch-u": "ch-1"},
+			Datapaths:         map[uint64]*state.Datapath{7: lr, 5: sw},
+			PortByUUID:        map[string]*state.Port{"lrp-u": lrp, "lsp-u": lsp, "vm-u": vm},
+			PortByName:        map[string]*state.Port{"lrp-native": lrp, "lsp-native": lsp, "vm-native": vm},
+			PortByDP:          map[uint64][]*state.Port{7: {lrp}, 5: {lsp, vm}},
+			PortsByIP:         map[string][]string{"10.0.0.5": {"vm-native"}},
+			FIPs: []state.FIP{
+				{RouterDPKey: 7, RouterName: cms.DatapathDisplayName(lr), ExternalIP: "203.0.113.10", LogicalIP: "10.0.0.5"},
+			},
+			FIPsByExternalIP: map[string][]int{"203.0.113.10": {0}},
+			FIPsByLogicalIP:  map[string][]int{"10.0.0.5": {0}},
+		}
+		st.SetCMS(cms)
+		return st
+	}
+
+	routerMeta := make([]byte, 8)
+	binary.BigEndian.PutUint64(routerMeta, 7)
+	fipDst := make([]byte, 4)
+	binary.BigEndian.PutUint32(fipDst, 0xcb00710a) // 203.0.113.10
+
+	// Verify CMS="none": strict native OVN names/addresses, zero OpenStack-only labels.
+	eNone := New(&config.Config{CMS: "none", Chassis: "ch-1", RouterPortsEnabled: true, VMPortsEnabled: true, FIPEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer eNone.Close()
+	stNone := buildFixture(eNone.cms)
+	resNone := &scrapeResult{
+		st: stNone,
+		fipDnat: []ofclient.FlowStat{
+			{PacketCount: 5, ByteCount: 50, HasNAT: true, Match: ofclient.OXM{0x80000408: routerMeta, 0x80001804: fipDst}},
+		},
+	}
+	chNone := make(chan prometheus.Metric, 32)
+	go func() {
+		eNone.emitRouterInfo(chNone, resNone, "ch-1")
+		eNone.emitVMInfo(chNone, resNone, "ch-1")
+		eNone.emitFIPInfo(chNone, resNone, "ch-1")
+		eNone.emitFIPRouter(chNone, resNone, "ch-1")
+		close(chNone)
+	}()
+	noneByDesc := map[*prometheus.Desc]map[string]string{}
+	for _, m := range collectNamed(t, chNone) {
+		noneByDesc[m.desc] = labels(m.d)
+	}
+	rLabels := noneByDesc[eNone.routerInfo]
+	if rLabels["router"] != "native-r1" || rLabels["network"] != "native-sw1" || rLabels["addresses"] != "192.0.2.2" {
+		t.Fatalf("cms=none router_port_info labels = %v", rLabels)
+	}
+	if _, has := rLabels["ext_gw"]; has {
+		t.Fatalf("cms=none router_port_info must not have ext_gw: %v", rLabels)
+	}
+	vLabels := noneByDesc[eNone.vmInfo]
+	if vLabels["network"] != "native-sw1" || vLabels["addresses"] != "10.0.0.5" {
+		t.Fatalf("cms=none vm_port_info labels = %v", vLabels)
+	}
+	for _, forbidden := range []string{"project_id", "device_id", "fip"} {
+		if _, has := vLabels[forbidden]; has {
+			t.Fatalf("cms=none vm_port_info must not have %q: %v", forbidden, vLabels)
+		}
+	}
+	fLabels := noneByDesc[eNone.fipInfo]
+	if fLabels["router"] != "native-r1" || fLabels["fip"] != "203.0.113.10" || fLabels["port"] != "vm-native" {
+		t.Fatalf("cms=none fip_info labels = %v", fLabels)
+	}
+	for _, forbidden := range []string{"project_id", "port_name", "entry_kind", "device_id"} {
+		if _, has := fLabels[forbidden]; has {
+			t.Fatalf("cms=none fip_info must not have %q: %v", forbidden, fLabels)
+		}
+	}
+	ftLabels := noneByDesc[eNone.fipPkts]
+	if ftLabels["fip"] != "203.0.113.10" || ftLabels["router"] != "native-r1" {
+		t.Fatalf("cms=none fip_traffic labels = %v", ftLabels)
+	}
+	if _, has := ftLabels["project_id"]; has {
+		t.Fatalf("cms=none fip_traffic must not have project_id: %v", ftLabels)
+	}
+
+	// Verify CMS="openstack": OpenStack labels present with expected values.
+	eOS := New(&config.Config{CMS: "openstack", Chassis: "ch-1", RouterPortsEnabled: true, VMPortsEnabled: true, FIPEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer eOS.Close()
+	stOS := buildFixture(eOS.cms)
+	resOS := &scrapeResult{
+		st: stOS,
+		fipDnat: []ofclient.FlowStat{
+			{PacketCount: 5, ByteCount: 50, HasNAT: true, Match: ofclient.OXM{0x80000408: routerMeta, 0x80001804: fipDst}},
+		},
+	}
+	chOS := make(chan prometheus.Metric, 32)
+	go func() {
+		eOS.emitRouterInfo(chOS, resOS, "ch-1")
+		eOS.emitVMInfo(chOS, resOS, "ch-1")
+		eOS.emitFIPInfo(chOS, resOS, "ch-1")
+		eOS.emitFIPRouter(chOS, resOS, "ch-1")
+		close(chOS)
+	}()
+	osByDesc := map[*prometheus.Desc]map[string]string{}
+	for _, m := range collectNamed(t, chOS) {
+		osByDesc[m.desc] = labels(m.d)
+	}
+	if got := osByDesc[eOS.routerInfo]; got["router"] != "os-r1" || got["network"] != "os-sw1" || got["addresses"] != "198.51.100.1/24" || got["ext_gw"] != "true" {
+		t.Fatalf("cms=openstack router_port_info = %v", got)
+	}
+	if got := osByDesc[eOS.vmInfo]; got["network"] != "os-sw1" || got["addresses"] != "10.99.0.5/24" || got["project_id"] != "os-proj" || got["device_id"] != "os-dev" || got["fip"] != "203.0.113.10" {
+		t.Fatalf("cms=openstack vm_port_info = %v", got)
+	}
+	if got := osByDesc[eOS.fipInfo]; got["router"] != "os-r1" || got["project_id"] != "os-proj" || got["port_name"] != "os-port" || got["entry_kind"] != "vm" || got["device_id"] != "os-dev" {
+		t.Fatalf("cms=openstack fip_info = %v", got)
+	}
+	if got := osByDesc[eOS.fipPkts]; got["router"] != "os-r1" || got["project_id"] != "os-proj" {
+		t.Fatalf("cms=openstack fip_traffic = %v", got)
+	}
 }

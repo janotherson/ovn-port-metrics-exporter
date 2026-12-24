@@ -4,7 +4,9 @@ package state
 
 import (
 	"context"
-	"log"
+	"crypto/tls"
+	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -16,24 +18,20 @@ import (
 )
 
 // sbReplica keeps a live copy of the SB tables via an RFC 7047 monitor
-// subscription on a persistent connection. Full SB loads (large Port_Binding
-// tables across multi-chassis clusters) then happen only on startup and
-// after connection loss instead of on every cache miss.
+// subscription on a persistent connection. Full SB loads happen only on
+// startup and after connection loss instead of on every cache miss.
 //
 // Snapshot semantics match Loader's TTL cache: the returned *State is
 // immutable and shared between concurrent scrapes (callers Clone() before
-// merging the OVS part). The snapshot is cached and rebuilt only when an
-// update notification arrives, so healthy scrapes pay zero.
+// merging the OVS part). Parsed immutable row records are cached per UUID
+// alongside r.rows so Snapshot() only links/indexes pre-parsed records.
 type sbReplica struct {
-	// fipEnabled gates the Logical_Flow monitor subscription: without the
-	// per-FIP mode the full LF copy would cost replica memory and dump
-	// bandwidth for a family nobody reads. Static config (set once at
-	// construction from the loader, which takes it from --traffic.fip).
-	fipEnabled bool
-	omitVIFs   bool
-	// immediateFirst skips the initial full-jitter ladder delay on the very
-	// first subscribe attempt (used when select fallback is disabled so cold
-	// start succeeds on the first scrape instead of waiting up to 60s).
+	fipEnabled     bool
+	omitVIFs       bool
+	needPortMAC    bool
+	cms            CMS
+	tlsCfg         *tls.Config
+	logger         *slog.Logger
 	immediateFirst bool
 
 	mu        sync.Mutex
@@ -42,56 +40,36 @@ type sbReplica struct {
 	ep        string
 	epChanged bool
 	cli       *ovsdbclient.Client
-	rows      map[string]map[string]ovsdbclient.Row // table -> uuid -> row
+	rows      map[string]map[string]ovsdbclient.Row // table -> uuid -> row (for update2/update3 diffs)
+
+	// Per-UUID immutable parsed caches updated incrementally during applyCond.
+	parsedDPs     map[string]*parsedDP
+	parsedPorts   map[string]*parsedPort
+	parsedChassis map[string]chassisEntry
+	parsedEncaps  map[string]string
+	parsedLFs     map[string]parsedLF
+
 	// lfRawUUIDs tracks UUIDs of all Logical_Flow rows received from SB before
 	// Phase 1 client-side filtering drops non-FIP/default rows. Feeds State.RawLFRows.
 	lfRawUUIDs map[string]struct{}
 	built      *State // invalidated on any change
+	epoch      uint64 // bumped on endpoint change / reset / initial dump
 	gen        uint64 // bumped on every state mutation/reset
 	alive      bool
-	// seeded is false until the initial monitor dump (or monitor_cond_since
-	// found=true delta) arrived: serving a snapshot before that would report
-	// an empty or stale SB to scrapes.
-	seeded    bool
-	seededAt  time.Time
-	seededCh  chan struct{} // closed while seeded==true; replaced when seeded clears
-	lastTxnID string        // latest OVSDB txn UUID from monitor_cond_since / update3
+	seeded     bool
+	seededAt   time.Time
+	seededCh   chan struct{} // closed while seeded==true; replaced when seeded clears
+	lastTxnID  string        // latest OVSDB txn UUID from monitor_cond_since / update3
 
-	// Resubscribe schedule parameters (adaptive, full-jitter); fields rather
-	// than consts so tests can shrink the delays and stay fast.
 	ladderScale time.Duration
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
-	// done is closed when run exits, so tests can assert the goroutine
-	// terminated (e.g. Close during a backoff sleep).
-	done chan struct{}
+	done     chan struct{}
 }
 
-// Resubscribe schedule — adaptive, no operator tuning. Official OVN sizing
-// puts ~50 clients behind one SB relay; a relay restart drops every monitor
-// at once, and each re-subscribe makes the relay re-compose a full initial
-// dump (~35MB of JSON on prod-scale SB, seconds of CPU each, serialized
-// server-side). Unmanaged, the fleet resubscribes in lockstep: N concurrent
-// composes blow the relay's CPU, clients time out mid-compose, reconnect and
-// restart the dump — a cyclic connect/reset storm the relay cannot exit on
-// its own (observed in the field).
-//
-// The wait before each (re)subscribe is full-jitter over a non-linear
-// ladder of consecutive failed subscribes (attempts that delivered no
-// initial dump; a delivered dump resets the count):
-//
-//	window(n) = min(n(n+1)/2, 30) minutes — 1, 3, 6, 10, 15, 21, 28, 30…
-//
-// i.e. the step grows by a minute each time and the ladder reaches its
-// 30-minute ceiling on the 8th consecutive failure. Data freshness never
-// stalls scrapes: while the monitor is down, the Loader serves the last cached
-// snapshot (or falls back to select queries when SelectFallback is enabled).
 const ladderCapMinutes = 30
 
-// ladderWindow is the wait window before a subscribe attempt made with
-// `fails` failed attempts (delivering no dump) since the last successful
-// one: the triangular ladder in minutes, capped.
 func ladderWindow(fails int, scale time.Duration) time.Duration {
 	n := fails + 1
 	minutes := n * (n + 1) / 2
@@ -101,9 +79,6 @@ func ladderWindow(fails int, scale time.Duration) time.Duration {
 	return time.Duration(minutes) * scale
 }
 
-// fullJitter returns a random duration in [0, d) ("full jitter"): a fleet
-// of exporters retrying together spreads over the whole window instead of
-// retrying in lockstep.
 func fullJitter(d time.Duration) time.Duration {
 	if d <= 0 {
 		return 0
@@ -111,8 +86,6 @@ func fullJitter(d time.Duration) time.Duration {
 	return time.Duration(rand.Int64N(int64(d)))
 }
 
-// defaultLadderScale is the newSBReplica ladder time unit (a var so tests
-// can shrink the fleet-wide defaults; production value is one minute).
 var defaultLadderScale = time.Minute
 
 func newSBReplica(ep string, fipEnabled bool) *sbReplica {
@@ -124,6 +97,21 @@ func newSBReplicaWithOpts(ep string, fipEnabled, omitVIFs bool) *sbReplica {
 }
 
 func newSBReplicaEndpoints(endpoints []string, fipEnabled, omitVIFs, immediateFirst bool) *sbReplica {
+	return newSBReplicaEndpointsWithCMS(endpoints, fipEnabled, omitVIFs, false, immediateFirst, nil)
+}
+
+func newSBReplicaEndpointsWithCMS(endpoints []string, fipEnabled, omitVIFs, needPortMAC, immediateFirst bool, cms CMS) *sbReplica {
+	return newSBReplicaWithOptions(endpoints, fipEnabled, omitVIFs, needPortMAC, immediateFirst, cms, nil, nil)
+}
+
+func newSBReplicaWithOptions(endpoints []string, fipEnabled, omitVIFs, needPortMAC, immediateFirst bool, cms CMS, tlsCfg *tls.Config, logger *slog.Logger) *sbReplica {
+	if cms == nil {
+		cms = cmsNone{}
+	}
+	var clonedTLS *tls.Config
+	if tlsCfg != nil {
+		clonedTLS = tlsCfg.Clone()
+	}
 	eps := slices.Clone(endpoints)
 	ep := ""
 	if len(eps) > 0 {
@@ -132,16 +120,51 @@ func newSBReplicaEndpoints(endpoints []string, fipEnabled, omitVIFs, immediateFi
 	return &sbReplica{
 		endpoints:      eps,
 		ep:             ep,
-		cli:            ovsdbclient.NewClient(ep),
+		cli:            ovsdbclient.NewClientWithOptions(ep, ovsdbclient.ClientOptions{TLSConfig: clonedTLS, Logger: logger}),
 		fipEnabled:     fipEnabled,
 		omitVIFs:       omitVIFs,
+		needPortMAC:    needPortMAC,
+		cms:            cms,
+		tlsCfg:         clonedTLS,
+		logger:         logger,
 		immediateFirst: immediateFirst,
 		rows:           map[string]map[string]ovsdbclient.Row{},
+		parsedDPs:      map[string]*parsedDP{},
+		parsedPorts:    map[string]*parsedPort{},
+		parsedChassis:  map[string]chassisEntry{},
+		parsedEncaps:   map[string]string{},
+		parsedLFs:      map[string]parsedLF{},
 		seededCh:       make(chan struct{}),
 		ladderScale:    defaultLadderScale,
 		stopCh:         make(chan struct{}),
 		done:           make(chan struct{}),
 	}
+}
+
+func (r *sbReplica) clientOpts() ovsdbclient.ClientOptions {
+	return ovsdbclient.ClientOptions{
+		TLSConfig: r.tlsCfg,
+		Logger:    r.logger,
+	}
+}
+
+func (r *sbReplica) initParsedLocked() {
+	r.rows = map[string]map[string]ovsdbclient.Row{}
+	r.parsedDPs = map[string]*parsedDP{}
+	r.parsedPorts = map[string]*parsedPort{}
+	r.parsedChassis = map[string]chassisEntry{}
+	r.parsedEncaps = map[string]string{}
+	r.parsedLFs = map[string]parsedLF{}
+}
+
+func (r *sbReplica) clearRowsLocked() {
+	r.rows = nil
+	r.parsedDPs = nil
+	r.parsedPorts = nil
+	r.parsedChassis = nil
+	r.parsedEncaps = nil
+	r.parsedLFs = nil
+	r.lfRawUUIDs = nil
 }
 
 // Endpoint returns the SB endpoint this replica currently follows.
@@ -151,9 +174,7 @@ func (r *sbReplica) Endpoint() string {
 	return r.ep
 }
 
-// setEndpoints updates the replica's HA failover candidate list. If the
-// currently active endpoint is still advertised, the subscription stays on it;
-// otherwise the active client is closed so run() switches immediately.
+// setEndpoints updates the replica's HA failover candidate list.
 func (r *sbReplica) setEndpoints(eps []string) {
 	if len(eps) == 0 {
 		return
@@ -168,17 +189,17 @@ func (r *sbReplica) setEndpoints(eps []string) {
 	r.epIdx = 0
 	r.ep = r.endpoints[0]
 	oldCli := r.cli
-	r.cli = ovsdbclient.NewClient(r.ep)
+	r.cli = ovsdbclient.NewClientWithOptions(r.ep, r.clientOpts())
 	r.alive = false
 	r.epChanged = true
 	if r.seeded {
 		r.seeded = false
 		r.seededCh = make(chan struct{})
 	}
-	r.rows = nil
-	r.lfRawUUIDs = nil
+	r.clearRowsLocked()
 	r.lastTxnID = ""
 	r.built = nil
+	r.epoch++
 	r.gen++
 	r.mu.Unlock()
 	if oldCli != nil {
@@ -186,9 +207,7 @@ func (r *sbReplica) setEndpoints(eps []string) {
 	}
 }
 
-// WaitSeeded blocks until the replica is alive and seeded, stopped, or ctx is
-// done. Continues waiting across transient post-seed disconnects until either
-// a healthy snapshot is available or ctx/stopCh terminates the wait.
+// WaitSeeded blocks until the replica is alive and seeded, stopped, or ctx is done.
 func (r *sbReplica) WaitSeeded(ctx context.Context) bool {
 	for {
 		r.mu.Lock()
@@ -203,8 +222,6 @@ func (r *sbReplica) WaitSeeded(ctx context.Context) bool {
 			if r.healthy() {
 				return true
 			}
-			// Transient disconnect cleared r.seeded before we woke: yield
-			// briefly via stop/ctx and wait for the next seededCh cycle.
 			select {
 			case <-r.stopCh:
 				return false
@@ -220,24 +237,19 @@ func (r *sbReplica) WaitSeeded(ctx context.Context) bool {
 	}
 }
 
-// healthy reports whether the replica currently serves snapshots: the
-// connection is alive and the initial monitor dump has arrived.
 func (r *sbReplica) healthy() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.alive && r.seeded
 }
 
-// Snapshot returns the current state when the subscription is healthy.
-// Rebuilding from raw rows runs unlocked so concurrent apply() calls are never
-// stalled by a full buildSBState; stored row maps in r.rows are never mutated
-// after insertion (updates install a fresh map copy).
-// buildHook, when non-nil, runs inside Snapshot's unlocked build window
-// (between the row copy and buildSBState). Test-only injection point: it
-// lets a test race a replica reset into the build deterministically. nil in
-// production.
+// buildHook, when non-nil, runs inside Snapshot's unlocked build window.
+// Test-only injection point; nil in production.
 var buildHook func(r *sbReplica)
 
+// Snapshot returns the current state when the subscription is healthy.
+// Rebuilding from pre-parsed immutable row records runs unlocked so concurrent
+// apply() calls are never stalled by indexing.
 func (r *sbReplica) Snapshot() (*State, bool) {
 	r.mu.Lock()
 	if !r.alive || !r.seeded {
@@ -246,28 +258,44 @@ func (r *sbReplica) Snapshot() (*State, bool) {
 	}
 	if r.built != nil {
 		st := r.built
+		if r.fipEnabled {
+			rawLFRows := len(r.lfRawUUIDs)
+			if st.RawLFRows != rawLFRows && (rawLFRows == 0 || st.RawLFRows == 0) {
+				cp := *st
+				cp.RawLFRows = rawLFRows
+				r.built = &cp
+				st = r.built
+			}
+		}
 		r.mu.Unlock()
 		return st, true
 	}
-	res := make(map[string][]ovsdbclient.Row, len(r.rows))
-	for table, rows := range r.rows {
-		if table == lfTable && !r.fipEnabled {
-			continue
+	dps := make([]*parsedDP, 0, len(r.parsedDPs))
+	for _, dp := range r.parsedDPs {
+		dps = append(dps, dp)
+	}
+	ports := make([]*parsedPort, 0, len(r.parsedPorts))
+	for _, p := range r.parsedPorts {
+		ports = append(ports, p)
+	}
+	chassis := maps.Clone(r.parsedChassis)
+	encaps := maps.Clone(r.parsedEncaps)
+	var lfs []parsedLF
+	if r.fipEnabled && len(r.parsedLFs) > 0 {
+		lfs = make([]parsedLF, 0, len(r.parsedLFs))
+		for _, lf := range r.parsedLFs {
+			lfs = append(lfs, lf)
 		}
-		out := make([]ovsdbclient.Row, 0, len(rows))
-		for _, row := range rows {
-			out = append(out, row)
-		}
-		res[table] = out
 	}
 	rawLFRows := len(r.lfRawUUIDs)
+	epoch := r.epoch
 	gen := r.gen
 	r.mu.Unlock()
 
 	if buildHook != nil {
 		buildHook(r)
 	}
-	st, err := buildSBState(res)
+	st, err := buildStateFromParsed(dps, ports, chassis, encaps, lfs, r.cms)
 	if err != nil {
 		return nil, false
 	}
@@ -275,73 +303,112 @@ func (r *sbReplica) Snapshot() (*State, bool) {
 		st.RawLFRows = rawLFRows
 	}
 	r.mu.Lock()
-	if r.alive && r.seeded && r.gen == gen {
-		r.built = st
+	if !r.alive || !r.seeded || r.epoch != epoch {
 		r.mu.Unlock()
-		return st, true
+		return nil, false
+	}
+	if r.gen == gen {
+		r.built = st
 	}
 	r.mu.Unlock()
-	// The gen check failed (replica reset/closed mid-build): the state was
-	// built from rows the replica no longer serves. Publishing it would
-	// label the OLD endpoint's data with the current one — report it
-	// unavailable so the scrape falls back instead.
-	return nil, false
+	return st, true
 }
 
-// apply merges one monitor batch (nil row = delete) and invalidates the
-// cached snapshot when the retained state changes. The initial dump
-// (initial=true) is authoritative: it replaces the accumulated rows and marks
-// the replica seeded. Incremental batches arriving before the initial dump are
-// dropped: applying a delta to an unseeded copy would look complete while
-// missing every row the delta does not touch. (Batch loss itself cannot happen
-// silently: the ovsdbclient reader tears the connection down on subscriber
-// overflow, and the resubscribe re-sends the full dump as the initial batch.)
-//
-// Monitor batches differ from select results in ways that are normalized
-// here, because buildSBState consumes select-format rows:
-//
-//   - rows are keyed by UUID and do not carry a "_uuid" column — it is
-//     injected from the map key;
-//   - real ovsdb-server (RFC 7047 v1, ovsdb/monitor.c row-update
-//     composition) wraps every row: initial/insert/modify carry
-//     {"new": <row>} ("new" is the full new image for a modify), delete
-//     carries {"old": <row>}; the wrapper is unwrapped before storage, so
-//     "old"/"new" never leak in as column names. update2-style bare rows
-//     (no old/new wrapper) pass through unchanged;
-//   - a row deleted by an update2-style batch arrives as an empty object —
-//     it removes the stored row;
-//   - non-FIP Logical_Flow rows are filtered out before storage so unrelated
-//     logical-flow churn neither consumes replica memory nor invalidates built.
-//
-// The work is split so the lock is never held across heavy per-row CPU:
-// phase 1 (unlocked) normalizes every incoming row — unwraps the RFC 7047
-// {"new": ...} wrappers, injects _uuid, and runs the FIP candidate regexes,
-// which on the initial dump means tens of thousands of Logical_Flow rows;
-// phase 2 (locked) only merges the prepared updates into r.rows. Without the
-// split, a multi-second apply inside the initial dump would stall every
-// concurrent Snapshot()/healthy() call and burn the shared scrape budget
-// exactly when the fleet reconnects after a relay restart. Only the rare
-// update2-style partial row needs the current stored image for merging, so
-// it is deferred to phase 2 verbatim.
 type lfUpdate struct {
-	// del removes the row if present (a real delete, an {"old": ...}
-	// delete-only update, or a normalized non-candidate Logical_Flow row).
-	del bool
-	// next is the normalized full-image row to store.
-	next ovsdbclient.Row
-	// raw is the untouched update2-style bare row; it is merged against
-	// the stored image under the lock in phase 2.
-	raw ovsdbclient.Row
-	// partial marks raw as needing merge-with-stored semantics.
+	del     bool
+	next    ovsdbclient.Row
+	raw     ovsdbclient.Row
 	partial bool
-	// diff marks raw as an update2/update3 "modify" (<row-update2>) where
-	// set/map/optional columns carry OVSDB datum diffs rather than full
-	// replacement values.
-	diff bool
+	diff    bool
+
+	dp      *parsedDP
+	port    *parsedPort
+	chassis chassisEntry
+	encapIP string
+	lf      parsedLF
 }
 
-// extractFullRow unwraps an RFC 7047 v1 ("new") or update2/update3
-// ("initial"/"insert") full-row image from a monitor batch entry.
+func (r *sbReplica) setParsedFromUpdateLocked(table, uuid string, u lfUpdate) {
+	switch table {
+	case "Datapath_Binding":
+		if r.parsedDPs == nil {
+			r.parsedDPs = map[string]*parsedDP{}
+		}
+		r.parsedDPs[uuid] = u.dp
+	case "Port_Binding":
+		if r.parsedPorts == nil {
+			r.parsedPorts = map[string]*parsedPort{}
+		}
+		r.parsedPorts[uuid] = u.port
+	case "Chassis":
+		if r.parsedChassis == nil {
+			r.parsedChassis = map[string]chassisEntry{}
+		}
+		r.parsedChassis[uuid] = u.chassis
+	case "Encap":
+		if r.parsedEncaps == nil {
+			r.parsedEncaps = map[string]string{}
+		}
+		r.parsedEncaps[uuid] = u.encapIP
+	case lfTable:
+		if r.parsedLFs == nil {
+			r.parsedLFs = map[string]parsedLF{}
+		}
+		r.parsedLFs[uuid] = u.lf
+	}
+}
+
+func (r *sbReplica) delParsedLocked(table, uuid string) {
+	switch table {
+	case "Datapath_Binding":
+		delete(r.parsedDPs, uuid)
+	case "Port_Binding":
+		delete(r.parsedPorts, uuid)
+	case "Chassis":
+		delete(r.parsedChassis, uuid)
+	case "Encap":
+		delete(r.parsedEncaps, uuid)
+	case lfTable:
+		delete(r.parsedLFs, uuid)
+	}
+}
+
+func (r *sbReplica) parseAndStoreLocked(table, uuid string, next ovsdbclient.Row, preParsedLF *parsedLF) {
+	switch table {
+	case "Datapath_Binding":
+		if r.parsedDPs == nil {
+			r.parsedDPs = map[string]*parsedDP{}
+		}
+		r.parsedDPs[uuid] = parseDatapathRow(next)
+	case "Port_Binding":
+		if r.parsedPorts == nil {
+			r.parsedPorts = map[string]*parsedPort{}
+		}
+		r.parsedPorts[uuid] = parsePortRow(next)
+	case "Chassis":
+		if r.parsedChassis == nil {
+			r.parsedChassis = map[string]chassisEntry{}
+		}
+		_, entry := parseChassisRow(next)
+		r.parsedChassis[uuid] = entry
+	case "Encap":
+		if r.parsedEncaps == nil {
+			r.parsedEncaps = map[string]string{}
+		}
+		_, ip := parseEncapRow(next)
+		r.parsedEncaps[uuid] = ip
+	case lfTable:
+		if r.parsedLFs == nil {
+			r.parsedLFs = map[string]parsedLF{}
+		}
+		if preParsedLF != nil {
+			r.parsedLFs[uuid] = *preParsedLF
+		} else {
+			r.parsedLFs[uuid] = parseLFRow(next)
+		}
+	}
+}
+
 func extractFullRow(row ovsdbclient.Row) (map[string]any, bool) {
 	for _, k := range []string{"new", "initial", "insert"} {
 		if m, ok := row[k].(map[string]any); ok {
@@ -364,7 +431,7 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 		return
 	}
 
-	// Phase 1 — unlocked normalization (see the apply doc comment).
+	// Phase 1 — unlocked normalization and row parsing.
 	updates := make(map[string]map[string]lfUpdate, len(changes))
 	var lfRawAdd, lfRawDel []string
 	for table, rows := range changes {
@@ -373,8 +440,6 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 		}
 		var ups map[string]lfUpdate
 		if table == lfTable && initial {
-			// On an initial dump only candidate Logical_Flow rows are kept;
-			// avoid pre-allocating ~100k+ entries for dropped non-FIP rows.
 			ups = map[string]lfUpdate{}
 		} else {
 			ups = make(map[string]lfUpdate, len(rows))
@@ -382,7 +447,6 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 		for uuid, row := range rows {
 			switch {
 			case len(row) == 0:
-				// Deleted row (empty object in the batch).
 				if table == lfTable && !initial {
 					lfRawDel = append(lfRawDel, uuid)
 				}
@@ -391,11 +455,6 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 				}
 				ups[uuid] = lfUpdate{del: true}
 			default:
-				// RFC 7047 v1 <row-update> wraps initial/insert/modify in
-				// {"new": <row>} and delete in {"old": <row>}; update2/update3
-				// wrap rows in {"initial": <row>}, {"insert": <row>},
-				// {"modify": <row>}, or {"delete": null}. Unwrap cleanly so
-				// wrapper keys never leak in as column names.
 				if fullImg, ok := extractFullRow(row); ok {
 					if table == lfTable {
 						lfRawAdd = append(lfRawAdd, uuid)
@@ -405,27 +464,34 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 						next[col] = v
 					}
 					if next["_uuid"] == nil {
-						// Monitor batches key rows by UUID and omit the _uuid
-						// column; select-format rows carry it. Inject it so
-						// buildSBState sees one row shape.
 						next["_uuid"] = []any{"uuid", uuid}
 					}
-					if table == lfTable && !isFIPCandidateLFRow(next) {
-						if initial {
-							// r.rows is replaced from scratch on initial=true;
-							// skip inserting ~100k+ tombstones.
+					u := lfUpdate{next: next}
+					switch table {
+					case "Datapath_Binding":
+						u.dp = parseDatapathRow(next)
+					case "Port_Binding":
+						u.port = parsePortRow(next)
+					case "Chassis":
+						_, u.chassis = parseChassisRow(next)
+					case "Encap":
+						_, u.encapIP = parseEncapRow(next)
+					case lfTable:
+						lf := parseLFRow(next)
+						if !lf.isCandidate() {
+							if initial {
+								continue
+							}
+							ups[uuid] = lfUpdate{del: true}
 							continue
 						}
-						// Incremental delta: remove it if stored, skip otherwise.
-						ups[uuid] = lfUpdate{del: true}
-						continue
+						u.lf = lf
 					}
-					ups[uuid] = lfUpdate{next: next}
+					ups[uuid] = u
 				} else if mv, ok := row["modify"].(map[string]any); ok {
 					if table == lfTable {
 						lfRawAdd = append(lfRawAdd, uuid)
 					}
-					// update2/update3 partial modify: apply OVSDB column diff against stored row in Phase 2.
 					ups[uuid] = lfUpdate{raw: mv, partial: true, diff: true}
 				} else if _, hasDel := row["delete"]; hasDel {
 					if table == lfTable && !initial {
@@ -436,7 +502,6 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 					}
 					ups[uuid] = lfUpdate{del: true}
 				} else if _, ok := row["old"]; ok {
-					// Delete-only update: the row no longer exists.
 					if table == lfTable && !initial {
 						lfRawDel = append(lfRawDel, uuid)
 					}
@@ -448,8 +513,6 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 					if table == lfTable {
 						lfRawAdd = append(lfRawAdd, uuid)
 					}
-					// Bare row (no wrapper): needs the stored image to know whether
-					// it is a full image or a partial modify — resolved under lock in phase 2.
 					ups[uuid] = lfUpdate{raw: row, partial: true}
 				}
 			}
@@ -459,30 +522,25 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 		}
 	}
 
-	// Phase 2 — short locked merge of the prepared updates.
+	// Phase 2 — short locked merge of prepared updates and parsed caches.
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.alive {
-		// Replica disconnected or closed while Phase 1 ran unlocked; an initial
-		// batch arriving past teardown must not resurrect r.rows/r.seeded.
 		return
 	}
 	wasSeeded := r.seeded
 	changed := initial
 	if initial {
-		r.rows = map[string]map[string]ovsdbclient.Row{}
+		r.initParsedLocked()
 		r.lfRawUUIDs = make(map[string]struct{}, len(lfRawAdd))
 		for _, u := range lfRawAdd {
 			r.lfRawUUIDs[u] = struct{}{}
 		}
 		r.seeded = true
 		r.seededAt = time.Now()
-		// Replace any prior txn ID: a fallback to monitor_cond/monitor delivers
-		// initial=true with txnID="" and must clear any stale resume cursor.
 		r.lastTxnID = txnID
+		r.epoch++
 	} else if !r.seeded && r.lastTxnID != "" && r.rows != nil && txnID != "" {
-		// Resumed via monitor_cond_since (found=true): apply delta onto
-		// retained rows without a full initial dump.
 		r.seeded = true
 		r.seededAt = time.Now()
 		changed = true
@@ -510,8 +568,6 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 	}
 	for table, ups := range updates {
 		if r.rows[table] == nil {
-			// Delete-only batches for a table with nothing stored are
-			// no-ops: skip the map allocation entirely.
 			onlyDels := true
 			for _, u := range ups {
 				if !u.del {
@@ -528,25 +584,20 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 			if u.del {
 				if _, ok := r.rows[table][uuid]; ok {
 					delete(r.rows[table], uuid)
+					r.delParsedLocked(table, uuid)
 					changed = true
 				}
 				continue
 			}
 			if !u.partial {
-				// Identical re-delivery (a modify notification carrying the
-				// same image, common on polling-style changelogs) must not
-				// churn gen/invalidated snapshot: short-circuit on equality.
-				// Safe trivially: both sides are plain JSON-decoded maps.
 				if cur, ok := r.rows[table][uuid]; ok && reflect.DeepEqual(cur, u.next) {
 					continue
 				}
 				r.rows[table][uuid] = u.next
+				r.setParsedFromUpdateLocked(table, uuid, u)
 				changed = true
 				continue
 			}
-			// update2/update3 modify diff or legacy bare row: clone the stored
-			// row so concurrent unlocked Snapshot()/buildSBState readers never
-			// observe in-place writes.
 			row := u.raw
 			var next ovsdbclient.Row
 			cur, exists := r.rows[table][uuid]
@@ -583,17 +634,24 @@ func (r *sbReplica) applyCond(changes ovsdbclient.MonitorChanges, initial bool, 
 			if next["_uuid"] == nil {
 				next["_uuid"] = []any{"uuid", uuid}
 			}
-			if table == lfTable && !isFIPCandidateLFRow(next) {
-				if exists {
-					delete(r.rows[table], uuid)
-					changed = true
+			var parsedLFVal *parsedLF
+			if table == lfTable {
+				lf := parseLFRow(next)
+				if !lf.isCandidate() {
+					if exists {
+						delete(r.rows[table], uuid)
+						r.delParsedLocked(table, uuid)
+						changed = true
+					}
+					continue
 				}
-				continue
+				parsedLFVal = &lf
 			}
 			if exists && reflect.DeepEqual(cur, next) {
 				continue
 			}
 			r.rows[table][uuid] = next
+			r.parseAndStoreLocked(table, uuid, next, parsedLFVal)
 			changed = true
 		}
 	}
@@ -619,17 +677,14 @@ func (r *sbReplica) setAliveLocked() {
 		r.seededCh = make(chan struct{})
 	}
 	if r.lastTxnID == "" || r.rows == nil {
-		r.rows = map[string]map[string]ovsdbclient.Row{}
+		r.initParsedLocked()
 		r.lfRawUUIDs = nil
 	}
 	r.built = nil
+	r.epoch++
 	r.gen++
 }
 
-// applyUpdate2ColumnDiff applies one column entry from an OVSDB <row-update2>
-// "modify" message onto the stored value curVal. Per ovsdb-server(7), set,
-// optional (min:0, max:1), and map columns carry ovsdb_datum_diff deltas
-// rather than full replacement values.
 func applyUpdate2ColumnDiff(table, col string, curVal, diffVal any) any {
 	switch {
 	case table == "Datapath_Binding" && col == "external_ids",
@@ -773,21 +828,12 @@ func applyOVSDBStringSetDiff(curVal, diffVal any) any {
 	}
 }
 
-// run subscribes and resubscribes until Close or loader shutdown. Every
-// subscription starts with monitor_cond_since (resuming via delta when
-// lastTxnID is retained, or full initial dump otherwise), falling back to
-// monitor_cond — and to v1 monitor only when no table requires server-side
-// where filtering (NoV1Fallback).
-//
-// The wait before each (re)subscribe is full-jitter over the ladder window
-// (see ladderWindow). When immediateFirst is set (monitor-only cold start),
-// the very first attempt connects immediately; failover across multiple
-// endpoints in r.endpoints also rotates immediately once per cycle before
-// stepping up the ladder.
-func (r *sbReplica) run(logger *log.Logger) {
+// run subscribes and resubscribes until Close or loader shutdown.
+func (r *sbReplica) run(logger *slog.Logger) {
 	defer close(r.done)
-	// fails counts subscribe cycles that delivered no initial dump since
-	// the last delivered one; it indexes the ladder window.
+	if logger == nil {
+		logger = r.logger
+	}
 	fails := 0
 	epFails := 0
 	firstAttempt := true
@@ -805,7 +851,7 @@ func (r *sbReplica) run(logger *log.Logger) {
 			case <-time.After(fullJitter(ladderWindow(fails, r.ladderScale))):
 			}
 		}
-		reqs := sbMonitorRequests(r.fipEnabled, r.omitVIFs)
+		reqs := sbMonitorRequests(r.fipEnabled, r.omitVIFs, r.needPortMAC)
 		r.mu.Lock()
 		select {
 		case <-r.stopCh:
@@ -838,18 +884,13 @@ func (r *sbReplica) run(logger *log.Logger) {
 		}
 		nEndpoints := len(r.endpoints)
 		if !seeded {
-			// Failed before seeding: discard any partial state and force a
-			// fresh initial dump on the next attempt.
-			r.rows = nil
-			r.lfRawUUIDs = nil
+			r.clearRowsLocked()
 			r.lastTxnID = ""
-			// Multi-endpoint HA: rotate to the next advertised endpoint if
-			// setEndpoints didn't already replace the active endpoint.
 			if !switchedByConfig && nEndpoints > 1 {
 				r.epIdx = (r.epIdx + 1) % nEndpoints
 				r.ep = r.endpoints[r.epIdx]
 				oldCli = r.cli
-				r.cli = ovsdbclient.NewClient(r.ep)
+				r.cli = ovsdbclient.NewClientWithOptions(r.ep, r.clientOpts())
 				switched = true
 				nextEp = r.ep
 			}
@@ -865,15 +906,10 @@ func (r *sbReplica) run(logger *log.Logger) {
 			stableMin = 30 * time.Second
 		}
 		if switchedByConfig {
-			// Explicit endpoint replacement via setEndpoints(): dial the new
-			// endpoint immediately instead of sleeping in ladder backoff.
 			fails = 0
 			epFails = 0
 			skipWait = true
 		} else if seeded && !seededAt.IsZero() && time.Since(seededAt) >= stableMin {
-			// The initial dump arrived and held steady past the short-flap
-			// floor: reset the ladder so the next loss waits the smallest
-			// window.
 			fails = 0
 			epFails = 0
 		} else if switched {
@@ -885,22 +921,18 @@ func (r *sbReplica) run(logger *log.Logger) {
 				fails++
 			}
 		} else {
-			// No seed (or immediate post-seed disconnect loop): walk one
-			// step up the ladder.
 			fails++
 		}
 		if logger != nil {
-			// A Close()-driven Monitor return is a normal shutdown, not a
-			// fallback event — the scrape path is going away with us.
 			select {
 			case <-r.stopCh:
 			default:
 				if switchedByConfig {
-					logger.Printf("[warn] ovn sb monitor on %s: %v (switching to %s)", ep, err, nextEp)
+					logger.Warn("ovn sb monitor switching endpoint", "from", ep, "to", nextEp, "err", err)
 				} else if switched {
-					logger.Printf("[warn] ovn sb monitor on %s: %v (failing over to %s)", ep, err, nextEp)
+					logger.Warn("ovn sb monitor failing over", "from", ep, "to", nextEp, "err", err)
 				} else {
-					logger.Printf("[warn] ovn sb monitor on %s: %v (reconnecting)", ep, err)
+					logger.Warn("ovn sb monitor disconnected, reconnecting", "endpoint", ep, "err", err)
 				}
 			}
 		}
@@ -915,16 +947,14 @@ func (r *sbReplica) Close() {
 	r.mu.Lock()
 	cli := r.cli
 	r.alive = false
-	// Clear seeded too: an in-flight apply past this point must not
-	// resurrect rows on a closed replica (apply's !seeded guard re-arms).
 	if r.seeded {
 		r.seeded = false
 		r.seededCh = make(chan struct{})
 	}
-	r.rows = nil
-	r.lfRawUUIDs = nil
+	r.clearRowsLocked()
 	r.lastTxnID = ""
 	r.built = nil
+	r.epoch++
 	r.gen++
 	r.mu.Unlock()
 	if cli != nil {
