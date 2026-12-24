@@ -198,7 +198,9 @@ stays SB-only:
   filter `Logical_Flow` **server-side** to only the two FIP NAT stages and
   request only `match`, `actions`, and `logical_datapath`:
   - `monitor_cond_since` uses **one** `<monitor-cond-request>` entry whose `where`
-    array OR-combines (`ovsdb_condition_match_any_clause`)
+    array OR-combines (ovsdb-server's `ovsdb_condition_match_any_clause` in
+    `ovsdb/condition.c`; the exporter-side builder is `lfMonitorWhere` in
+    `internal/state/sb.go`)
     `external_ids includes ["map",[["stage-name","lr_in_dnat"]]]` and
     `external_ids includes ["map",[["stage-name","lr_out_snat"]]]` (`ovsdb-server`
     in `ovsdb/monitor.c` forbids listing the same column in multiple monitor entries

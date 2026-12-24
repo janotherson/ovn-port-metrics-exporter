@@ -138,7 +138,7 @@ opt-in with `--traffic.fip`):
 - `ovn_fip_traffic_{packets,bytes}_total{chassis,router,fip,direction[,project_id]}`
   (gate `--traffic.fip`) — the exact north-south counters at the router
   termination point: flows matching the addresses themselves (ingress,
-  `ip4.dst`/`ip6.dst == FIP`; egress, `ip4.src`/`ip6.src ==` the FIP's internal address), so
+  `ip4.dst`/`ip6.dst == FIP`; egress, `ip4.src`/`ip6.src` match the FIP's internal address), so
   the value never depends on where the FIP is
   bound. Both IPv4 and IPv6 `dnat_and_snat` FIPs are supported with strict
   address-family matching, RFC 5952 canonicalization, and exact `/32` or `/128`
@@ -399,7 +399,7 @@ default `info`), `--log.format` (`ORE_LOG_FORMAT`, `text` | `json`, default
 device counters) — see `--help` for the full list.
 
 HTTP endpoints:
-- `<web.metrics-path>` (default `/metrics`, matched strictly — unrelated paths return `404`). Concurrent HTTP scrape requests are bounded by a semaphore (`4`; excess requests receive `503 Service Unavailable`). Overlapping scrapes share one in-flight collection cycle (with detached scrape-budget context and once-only side-effect recording so errors/logs are never double-counted).
+- `--web.metrics-path` (default `/metrics`, matched strictly — unrelated paths return `404`). Concurrent HTTP scrape requests are bounded by a semaphore (`4`; excess requests receive `503 Service Unavailable`). Overlapping scrapes share one in-flight collection cycle (with detached scrape-budget context and once-only side-effect recording so errors/logs are never double-counted).
 - `/healthz` — lightweight liveness probe returning `200 OK` with body `ok\n` (reserved; rejected as `--web.metrics-path`).
 - `/readyz` — readiness probe returning `200 OK` (`ok\n`) when all traffic sections are disabled, or when the SB monitor replica is healthy/seeded or a snapshot is loaded; returns `503 Service Unavailable` (`not ready\n`) while cold/unseeded (reserved; rejected as `--web.metrics-path`). On startup, `Exporter.Start()` triggers non-blocking background warmup before serving requests.
 
